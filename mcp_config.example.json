@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "qwen35-colab": {
+      "command": "/path/to/custom-model-inferencing/.venv/bin/python",
+      "args": [
+        "/path/to/custom-model-inferencing/qwen_mcp_server.py"
+      ],
+      "env": {
+        "QWEN_API_BASE": "http://127.0.0.1:8000/v1",
+        "QWEN_MODEL": "Qwen/Qwen3.5-35B-A3B-FP8"
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "custom-infer"
+version = "0.1.0"
+description = "Hardware-tuned vLLM deployment and bare-metal SM80/SM90 CUDA kernels for Qwen3.5-35B-A3B"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "openai>=1.0.0",
+]
+
+[project.optional-dependencies]
+client = [
+    "google-colab-cli>=0.8.0",
+    "mcp>=2.0.0",
+    "rich>=13.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+qwen-client = "custom_infer.clients.cli:main"
+qwen-mcp = "custom_infer.clients.mcp_server:main"
+qwen-load-test = "custom_infer.bench.load_test:main"
+qwen-bench-compare = "custom_infer.bench.compare:main"
+qwen-exp-loop = "custom_infer.bench.loop:main"
+
+[project.entry-points."vllm.general_plugins"]
+custom_infer_kernels = "custom_infer.plugin.register:register_plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]

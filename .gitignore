@@ -1,0 +1,34 @@
+# Virtual environments & local runtime state (SSH keys, sockets, endpoint.env)
+.venv/
+venv/
+.run/
+.env
+.env.*
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & CUDA/C++ extension artifacts
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+*.a
+*.cubin
+*.fatbin
+*.ptx
+*.tar.gz
+*.log
+
+# OS / Editor artifacts
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
