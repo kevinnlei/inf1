@@ -69,7 +69,18 @@ Measured inside 50-replay CUDA Graphs on A100-SXM4-40GB (`tests/bench_vs_vllm_gr
 
 ---
 
-## 4. Next Candidate Hypotheses (`Exp 02+`)
+## 4. High-Context Coding Test (`custom` Mode Only, 21K–30K Tokens)
+- **Workload**: 4 real-codebase prompts (`min=20,908`, `mean=25,264`, `max=29,618` input tokens; `max_tokens=512`; `thinking=off`), no baseline rerun.
+- **Raw JSON**: `benchmarks/exp01_custom_high_ctx_coding.json`
+
+| Conc | Out tok/s | Tot tok/s | Per-req tok/s | TTFT p50 (ms) | TPOT mean (ms) | E2E p50 (s) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 *(cold)* | **81.4** | 4,098.6 | 82.2 | 1,752.8 | **8.92** | 6.18 |
+| 4 *(warm prefix)* | **321.6** | **16,189.4** | 87.0 | **509.2** | **10.55** | 5.84 |
+
+---
+
+## 5. Next Candidate Hypotheses (`Exp 02+`)
 1. **Fuse `RMSNormGated` directly into `fused_gdn_decode` epilogue** (`lxe/gdn-decode-register-resident-state.md`): eliminates 30 separate kernel launches + intermediate `core_attn_out` HBM round-trips per decode step.
 2. **Sweep `MTP_NUM_SPEC_TOKENS` (`2` vs `3` vs `4`)** and benchmark **`C=32`** to find the peak throughput knee on the 15.05 GiB KV pool.
 3. **Ablate `CUSTOM_INFER_GDN=0` vs `1`** on this exact `exp01` config to isolate exact kernel-vs-config contribution.

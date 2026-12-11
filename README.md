@@ -40,6 +40,32 @@ To solve this without sacrificing vLLM's continuous batching, paged KV cache, or
 | **8** | 599.5 | **847.6** | **+41.4% (1.41×)** | 2,104.0 → **2,936.4** | 10.41 → **6.82 ms** (**1.52×**) | 437.5 → **347.2 ms** (-21%) | 3.10 → **1.90 s** (-39%) |
 | **16** | 1,030.3 | **1,435.6** | **+39.3% (1.39×)** | 3,294.6 → **4,590.7** | 12.77 → **8.11 ms** (**1.57×**) | 501.5 → **423.0 ms** (-16%) | 3.76 → **2.52 s** (-33%) |
 
+### High-Context Coding Test (`custom` Mode Only, 21K–30K Token Codebase Prompts)
+
+To verify realistic agentic coding contexts near the 32K server limit (without an apples-to-apples stock rerun), we ran real-codebase prompts from this repo (`min=20,908`, **`mean=25,264`**, `max=29,618` input tokens; `max_tokens=512`; `thinking=off`; 4 requests/level) on the live optimized A100-40GB server (`benchmarks/exp01_custom_high_ctx_coding.json`):
+
+| Concurrency | Input Tokens (min / mean / max) | Out tok/s | Total tok/s | Per-User tok/s | Decode TPOT | TTFT p50 | E2E p50 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **1** *(cold prefill)* | 20,908 / 25,264 / 29,618 | **81.4** | **4,098.6** | 82.2 | **8.92 ms** (~112 tok/s decode) | 1,752.8 ms | 6.18 s |
+| **4** *(warm prefix)* | 20,908 / 25,264 / 29,618 | **321.6** | **16,189.4** | **87.0** | **10.55 ms** (~95 tok/s decode) | **509.2 ms** | 5.84 s |
+
+All 4 concurrent 21K–30K token coding streams completed cleanly with zero OOMs (~101K total input tokens/batch) and prefix caching cut 25K-token TTFT from `1.75 s` to `509 ms`.
+
+### Public Benchmarks vs. This Setup (`Qwen3.5-35B-A3B`)
+
+> **Disclaimer**: Publicly reported numbers below are **not** apples-to-apples comparisons — they come from heterogeneous sources with **unmatched context windows, prompt distributions, output lengths, batch sizes, serving engines, quantization formats, and hardware**. Treat this table as a rough ecosystem reference only, not a controlled head-to-head benchmark.
+
+| Platform / Hardware | Precision / Engine | Single-Stream (`C=1`) | High-Concurrency Aggregate | Notes |
+| :--- | :--- |---:|---:| :--- |
+| **Alibaba Model Studio / Puter API** | Cloud FP8 / BF16 | ~130 – 154 tok/s | — | Managed hosted API endpoints |
+| **DeepInfra / Novita / GMI (H100 / H200)** | Cloud FP8 (vLLM / SGLang) | ~175 – 190 tok/s | — | Fast serverless FP8 APIs |
+| **RTX 4090 (24 GB, 1,008 GB/s)** | Q4_K_M (`llama.cpp`) | ~100 – 140 tok/s | N/A (VRAM-bound) | ~21.4 GB weights leaves slim KV headroom |
+| **RTX 5090 (32 GB, 1,792 GB/s)** | Q4 / Q5 (`llama.cpp` / custom) | ~140 – 350 tok/s | Low batch | Higher GDDR7 BW than A100-40GB (1,555 GB/s) |
+| **Enterprise vLLM (H100 / multi-GPU)** | FP8 (`vllm bench serve`) | ~150 – 190 tok/s | ~1,740+ tok/s (`C=32`) | Standard random-dataset serving |
+| **This Repo — Stock vLLM (A100-40GB)** | GPTQ-Int4 (vLLM 0.35) | **126.3 tok/s** (`6.94 ms` TPOT) | **1,030.3 tok/s** (`C=16`) | Controlled `prompts.jsonl` (mean 589 in / 256 out) |
+| **This Repo — `custom` (A100-40GB)** | **GPTQ-Int4 + SM80 CUDA v2 + FP16 GDN + MTP** | **202.3 tok/s** (`3.98 ms` TPOT ≈ 251 tok/s decode) | **1,435.6 tok/s** (`C=16`, **4,591 tot tok/s**) | Controlled `prompts.jsonl` (mean 589 in / 256 out) |
+| **This Repo — `custom` High-Ctx (A100-40GB)** | **Same `custom` stack** | **81.4 tok/s** (`8.92 ms` TPOT ≈ 112 tok/s decode) | **321.6 tok/s** (`C=4`, **16,189 tot tok/s**) | 21K–30K input tokens (mean 25,264 in / 512 out) |
+
 ### Key Engineering Findings
 
 - **CUDA-Graph kernel profiling catches real SM80 bottlenecks**: Eager PyTorch timing hides sub-30 µs kernels behind host launch latency. Measuring inside 50-replay CUDA Graphs (`tests/bench_vs_vllm_graph.py`) exposed L2 cache thrashing from sequence-major grid order and 4× CTA over-launching in v1 `fused_gdn_decode.cu`; fixing grid locality, 2-row software pipelining, and 128-bit `uint4` half-warps accelerated our GDN kernel **2.28×** (`47.8 -> 21.0 µs` at `B=16`, **1,619 GB/s** via L2; `rmsnorm_gated_g128` beats stock vLLM by **1.04×–1.06×**).
