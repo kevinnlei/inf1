@@ -325,9 +325,11 @@ async def api_check_endpoint_health(request: Request) -> Response:
     return JSONResponse(refreshed.model_dump())
 
 
-# ---------------------------------------------------------------------------
-# Routing & Shadow Policies
-# ---------------------------------------------------------------------------
+@_handle_api_errors
+async def api_clear_failed_endpoints(request: Request) -> Response:
+    deploy_manager = request.app.state.deploy_manager
+    cleared = await _maybe_await(deploy_manager.clear_failed_endpoints())
+    return JSONResponse({"cleared": cleared})
 
 
 @_handle_api_errors
@@ -573,6 +575,7 @@ def build_api_routes() -> list[Route]:
         Route("/api/models", api_list_models, methods=["GET"]),
         Route("/api/endpoints", api_list_endpoints, methods=["GET"]),
         Route("/api/endpoints", api_create_endpoint, methods=["POST"]),
+        Route("/api/endpoints/clear-failed", api_clear_failed_endpoints, methods=["POST"]),
         Route("/api/endpoints/{id:str}", api_update_endpoint, methods=["PATCH"]),
         Route("/api/endpoints/{id:str}", api_delete_endpoint, methods=["DELETE"]),
         Route("/api/endpoints/{id:str}/health", api_check_endpoint_health, methods=["POST"]),

@@ -144,6 +144,12 @@ export const api = {
     })
   },
 
+  clearFailedEndpoints(): Promise<{ cleared: number }> {
+    return requestJson<{ cleared: number }>('/api/endpoints/clear-failed', {
+      method: 'POST',
+    })
+  },
+
   checkEndpointHealth(id: string): Promise<Endpoint> {
     return requestJson<Endpoint>(`/api/endpoints/${encodeURIComponent(id)}/health`, {
       method: 'POST',

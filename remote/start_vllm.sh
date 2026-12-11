@@ -92,12 +92,14 @@ fi
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3.5-35B-A3B-FP8}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 
-# Auto-switch from FP8 (~38-42GB) to official GPTQ-Int4 (~24GB) on 40GB GPUs.
-if [[ "$EXPLICIT_MODEL" != "1" && "$MODEL_ID" == "Qwen/Qwen3.5-35B-A3B-FP8" && -n "$VRAM_MIB" && "$VRAM_MIB" -lt 48000 ]]; then
-  echo "Detected ${VRAM_MIB} MiB GPU (<48 GB): auto-switching to Qwen/Qwen3.5-35B-A3B-GPTQ-Int4."
-  MODEL_ID="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4"
-  if [[ "$MAX_MODEL_LEN" -gt 32768 ]]; then
-    MAX_MODEL_LEN=32768
+# Auto-switch from FP8 (~38-42GB, Hopper SM90+) to official GPTQ-Int4 (~24GB) on <48GB GPUs or Ampere SM80 GPUs.
+if [[ "$EXPLICIT_MODEL" != "1" && "$MODEL_ID" == "Qwen/Qwen3.5-35B-A3B-FP8" ]]; then
+  if [[ ( -n "$VRAM_MIB" && "$VRAM_MIB" -lt 48000 ) || ( -n "$COMPUTE_CAP" && "$COMPUTE_CAP" -lt 89 ) ]]; then
+    echo "Detected GPU (${VRAM_MIB} MiB, sm_${COMPUTE_CAP}): auto-switching from FP8 to Qwen/Qwen3.5-35B-A3B-GPTQ-Int4."
+    MODEL_ID="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4"
+    if [[ -n "$VRAM_MIB" && "$VRAM_MIB" -lt 48000 && "$MAX_MODEL_LEN" -gt 32768 ]]; then
+      MAX_MODEL_LEN=32768
+    fi
   fi
 fi
 

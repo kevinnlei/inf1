@@ -4,7 +4,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
   Eye,
+  FileText,
   GitFork,
   Loader2,
   Save,
@@ -26,13 +28,22 @@ import type {
   ShadowPair,
 } from '../api/types'
 import {
+  CopyButton,
   DeltaBadge,
   EndpointStatusBadge,
   fmtMs,
   fmtPct,
   fmtSec,
+  fmtTokPerSec,
   formatRelativeTime,
 } from '../components/Badges'
+import {
+  FinishReasonBadge,
+  RequestDetailPanel,
+  TestBurstPanel,
+  normalizeRequestLog,
+  type BurstTestItem,
+} from '../components/RequestInspector'
 
 interface TrafficPageProps {
   models: LogicalModelOverview[]
@@ -119,10 +130,13 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
   const [requestLogs, setRequestLogs] = useState<RequestLog[]>([])
   const [inspectorTab, setInspectorTab] = useState<'pairs' | 'requests'>('pairs')
   const [expandedTraceId, setExpandedTraceId] = useState<string | null>(null)
+  const [expandedRequestId, setExpandedRequestId] = useState<string | null>(null)
 
   // Burst sender
   const [burstRunning, setBurstRunning] = useState(false)
   const [burstProgress, setBurstProgress] = useState(0)
+  const [burstMaxTokens, setBurstMaxTokens] = useState<number>(128)
+  const [burstItems, setBurstItems] = useState<BurstTestItem[]>([])
 
   const modelEndpoints = useMemo(
     () => endpoints.filter((e) => e.logical_model === selectedModel),
@@ -309,22 +323,75 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
     setBurstRunning(true)
     setBurstProgress(0)
     setErrorMessage(null)
+
+    const initialItems: BurstTestItem[] = BURST_PROMPTS.map((prompt, index) => ({
+      index,
+      prompt,
+      maxTokens: burstMaxTokens,
+      temperature: 0.7,
+      enableThinking: false,
+      logicalModel: selectedModel,
+      status: index === 0 ? 'running' : 'pending',
+    }))
+    setBurstItems(initialItems)
+
+    // Switch bottom table to All Gateway Requests when shadowing is off so live rows are visible
+    if (!policy?.shadow.enabled && shadowPairs.length === 0) {
+      setInspectorTab('requests')
+    }
+
+    let failureCount = 0
     try {
       for (let i = 0; i < BURST_PROMPTS.length; i += 1) {
-        await api.sendPlayground({
-          logical_model: selectedModel,
-          prompt: BURST_PROMPTS[i],
-          max_tokens: 48,
-          temperature: 0.7,
-          enable_thinking: false,
-          wait_for_shadow_s: 3.0,
-        })
+        setBurstItems((prev) =>
+          prev.map((it) => (it.index === i ? { ...it, status: 'running' } : it)),
+        )
+        try {
+          const resp = await api.sendPlayground({
+            logical_model: selectedModel,
+            prompt: BURST_PROMPTS[i],
+            max_tokens: burstMaxTokens,
+            temperature: 0.7,
+            enable_thinking: false,
+            wait_for_shadow_s: 3.0,
+          })
+          setBurstItems((prev) =>
+            prev.map((it) =>
+              it.index === i
+                ? {
+                    ...it,
+                    status: 'completed',
+                    response: resp,
+                    completedAt: new Date().toISOString(),
+                  }
+                : it,
+            ),
+          )
+        } catch (err) {
+          failureCount += 1
+          const msg = err instanceof Error ? err.message : 'Test burst request failed'
+          setBurstItems((prev) =>
+            prev.map((it) =>
+              it.index === i
+                ? {
+                    ...it,
+                    status: 'error',
+                    error: msg,
+                    completedAt: new Date().toISOString(),
+                  }
+                : it,
+            ),
+          )
+        }
         setBurstProgress(i + 1)
         void fetchTrafficData()
       }
+      if (failureCount > 0) {
+        setErrorMessage(
+          `${failureCount} of ${BURST_PROMPTS.length} test requests failed — expand rows in the Test Burst Inspector below for details.`,
+        )
+      }
       await Promise.all([fetchTrafficData(), onRefresh()])
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Test burst request failed')
     } finally {
       setBurstRunning(false)
     }
@@ -335,6 +402,28 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
     endpoints.forEach((e) => map.set(e.id, e))
     return map
   }, [endpoints])
+
+  const shadowPairByTrace = useMemo(() => {
+    const map = new Map<string, ShadowPair>()
+    shadowPairs.forEach((p) => map.set(p.trace_id, p))
+    return map
+  }, [shadowPairs])
+
+  const requestLogsByTrace = useMemo(() => {
+    const map = new Map<string, { primary?: RequestLog; shadow?: RequestLog }>()
+    for (const r of requestLogs) {
+      const entry = map.get(r.trace_id) ?? {}
+      if (r.role === 'shadow') entry.shadow = r
+      else entry.primary = r
+      map.set(r.trace_id, entry)
+    }
+    return map
+  }, [requestLogs])
+
+  const handleJumpToShadowPair = useCallback((traceId: string) => {
+    setInspectorTab('pairs')
+    setExpandedTraceId(traceId)
+  }, [])
 
   return (
     <div className="space-y-6">
@@ -370,23 +459,48 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
           ) : null}
         </div>
 
-        <button
-          type="button"
-          onClick={handleSendBurst}
-          disabled={burstRunning || modelEndpoints.length === 0}
-          className="inline-flex items-center gap-2 rounded-lg bg-cyan-500/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-200 border border-cyan-500/40 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {burstRunning ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
-          ) : (
-            <Send className="h-3.5 w-3.5 text-cyan-300" />
-          )}
-          <span>
-            {burstRunning
-              ? `Sending ${burstProgress}/${BURST_PROMPTS.length} via Gateway...`
-              : 'Send 5 Test Requests Through Gateway'}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400"
+            title="Max completion tokens for each of the 5 test requests"
+          >
+            <span>Max tok:</span>
+            <select
+              aria-label="Test burst max tokens"
+              value={burstMaxTokens}
+              onChange={(e) => setBurstMaxTokens(Number.parseInt(e.target.value, 10))}
+              disabled={burstRunning}
+              className="bg-transparent font-mono text-zinc-200 focus:outline-none disabled:opacity-50"
+            >
+              <option value={48} className="bg-zinc-900">
+                48
+              </option>
+              <option value={128} className="bg-zinc-900">
+                128
+              </option>
+              <option value={256} className="bg-zinc-900">
+                256
+              </option>
+            </select>
+          </div>
+          <button
+            type="button"
+            onClick={handleSendBurst}
+            disabled={burstRunning || modelEndpoints.length === 0}
+            className="inline-flex items-center gap-2 rounded-lg bg-cyan-500/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-200 border border-cyan-500/40 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {burstRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+            ) : (
+              <Send className="h-3.5 w-3.5 text-cyan-300" />
+            )}
+            <span>
+              {burstRunning
+                ? `Sending ${burstProgress}/${BURST_PROMPTS.length} via Gateway...`
+                : 'Send 5 Test Requests Through Gateway'}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Feedback Alerts */}
@@ -401,6 +515,16 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
           <span>{saveMessage}</span>
         </div>
+      ) : null}
+
+      {/* Live 5-Test Burst Inspector */}
+      {burstItems.length > 0 ? (
+        <TestBurstPanel
+          items={burstItems}
+          running={burstRunning}
+          onRerun={handleSendBurst}
+          onDismiss={() => setBurstItems([])}
+        />
       ) : null}
 
       {/* Top 2-Column Policy Cards */}
@@ -892,7 +1016,9 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
             </button>
           </div>
           <span className="text-[11px] text-zinc-500">
-            Click any shadow pair row to inspect prompt &amp; side-by-side output previews
+            {inspectorTab === 'pairs'
+              ? 'Click any shadow pair row to inspect prompt, side-by-side outputs & raw JSON'
+              : 'Click any request row to inspect full prompt, response, parameters & raw JSON'}
           </span>
         </div>
 
@@ -937,6 +1063,7 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
                       pair.shadow_endpoint_name ||
                       endpointById.get(pair.shadow_endpoint_id)?.name ||
                       pair.shadow_impl_id
+                    const matchedLogs = requestLogsByTrace.get(pair.trace_id)
 
                     return (
                       <PairRow
@@ -945,6 +1072,8 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
                         priName={priName}
                         shdName={shdName}
                         tpotDeltaPct={tpotDeltaPct}
+                        primaryLog={matchedLogs?.primary}
+                        shadowLog={matchedLogs?.shadow}
                         expanded={isExpanded}
                         onToggle={() =>
                           setExpandedTraceId(isExpanded ? null : pair.trace_id)
@@ -965,64 +1094,42 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-800/80 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  <th className="px-4 py-2.5">Trace</th>
+                  <th className="w-8 px-4 py-2.5" />
+                  <th className="px-3 py-2.5">Trace</th>
                   <th className="px-3 py-2.5">Role</th>
                   <th className="px-3 py-2.5">Endpoint</th>
+                  <th className="px-3 py-2.5">Prompt</th>
                   <th className="px-3 py-2.5">Status</th>
                   <th className="px-3 py-2.5 text-right">TTFT</th>
                   <th className="px-3 py-2.5 text-right">TPOT</th>
+                  <th className="px-3 py-2.5 text-right">Tok/s</th>
                   <th className="px-3 py-2.5 text-right">Latency</th>
-                  <th className="px-3 py-2.5 text-right">Out Tok</th>
+                  <th className="px-3 py-2.5 text-right">Tokens</th>
                   <th className="px-4 py-2.5 text-right">When</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {requestLogs.map((req) => (
-                  <tr key={req.id} className="hover:bg-zinc-800/30">
-                    <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-400">
-                      {req.trace_id.slice(0, 12)}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-                          req.role === 'shadow'
-                            ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-                            : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300'
-                        }`}
-                      >
-                        {req.role}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span className="font-medium text-zinc-200">{req.endpoint_name || req.endpoint_id}</span>
-                      <span className="ml-1.5 font-mono text-[11px] text-zinc-500">{req.impl_id}</span>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span
-                        className={`font-mono text-[11px] ${
-                          req.success ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
-                        {req.success ? req.status_code ?? 200 : req.error ?? 'ERR'}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
-                      {fmtMs(req.ttft_ms)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-cyan-300">
-                      {fmtMs(req.tpot_ms, 2)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
-                      {fmtSec(req.latency_s)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
-                      {req.completion_tokens}
-                    </td>
-                    <td className="px-4 py-2.5 text-right text-[11px] text-zinc-500">
-                      {formatRelativeTime(req.created_at)}
-                    </td>
-                  </tr>
-                ))}
+                {requestLogs.map((req) => {
+                  const isExpanded = expandedRequestId === req.id
+                  const pairedShadow = shadowPairByTrace.get(req.trace_id) ?? null
+                  const tps =
+                    req.output_tok_per_s ??
+                    (req.latency_s > 0 && req.completion_tokens > 0
+                      ? req.completion_tokens / req.latency_s
+                      : null)
+
+                  return (
+                    <RequestLogRow
+                      key={req.id}
+                      req={req}
+                      tps={tps}
+                      pairedShadow={pairedShadow}
+                      expanded={isExpanded}
+                      onToggle={() => setExpandedRequestId(isExpanded ? null : req.id)}
+                      onJumpToShadowPair={handleJumpToShadowPair}
+                    />
+                  )
+                })}
               </tbody>
             </table>
           </div>
@@ -1032,11 +1139,132 @@ export function TrafficPage({ models, endpoints, eventTick, onRefresh }: Traffic
   )
 }
 
+function RequestLogRow({
+  req,
+  tps,
+  pairedShadow,
+  expanded,
+  onToggle,
+  onJumpToShadowPair,
+}: {
+  req: RequestLog
+  tps: number | null
+  pairedShadow: ShadowPair | null
+  expanded: boolean
+  onToggle: () => void
+  onJumpToShadowPair: (traceId: string) => void
+}) {
+  const normalized = useMemo(() => normalizeRequestLog(req), [req])
+
+  return (
+    <>
+      <tr
+        onClick={onToggle}
+        className={`cursor-pointer transition ${
+          expanded ? 'bg-zinc-800/50' : 'hover:bg-zinc-800/35'
+        }`}
+      >
+        <td className="px-4 py-2.5 text-zinc-500">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-indigo-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
+        </td>
+        <td className="px-3 py-2.5 font-mono text-[11px] text-zinc-400">
+          <div className="flex items-center gap-1.5">
+            <span>{req.trace_id.slice(0, 12)}</span>
+            {pairedShadow ? (
+              <span
+                title="Has paired shadow comparison"
+                className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1 py-0.2 text-[9px] text-cyan-300"
+              >
+                paired
+              </span>
+            ) : null}
+          </div>
+        </td>
+        <td className="px-3 py-2.5">
+          <span
+            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
+              req.role === 'shadow'
+                ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+                : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300'
+            }`}
+          >
+            {req.role}
+          </span>
+        </td>
+        <td className="px-3 py-2.5 whitespace-nowrap">
+          <span className="font-medium text-zinc-200">{req.endpoint_name || req.endpoint_id}</span>
+          <span className="ml-1.5 font-mono text-[11px] text-zinc-500">{req.impl_id}</span>
+        </td>
+        <td className="max-w-[240px] px-3 py-2.5">
+          <div className="truncate text-zinc-300" title={req.prompt_preview}>
+            {req.prompt_preview || <span className="text-zinc-600">—</span>}
+          </div>
+        </td>
+        <td className="px-3 py-2.5 whitespace-nowrap">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`font-mono text-[11px] ${
+                req.success ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {req.success ? req.status_code ?? 200 : req.status_code ?? 'ERR'}
+            </span>
+            {req.finish_reason === 'length' ? (
+              <span
+                title="Reached max_tokens limit"
+                className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.2 font-mono text-[9px] text-amber-300"
+              >
+                max_tok
+              </span>
+            ) : null}
+          </div>
+        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
+          {fmtMs(req.ttft_ms)}
+        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-cyan-300">
+          {fmtMs(req.tpot_ms, 2)}
+        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-emerald-300">
+          {tps !== null ? `${tps.toFixed(1)}` : '—'}
+        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
+          {fmtSec(req.latency_s)}
+        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-zinc-300">
+          <span className="text-zinc-500">{req.prompt_tokens}→</span>
+          <span>{req.completion_tokens}</span>
+        </td>
+        <td className="px-4 py-2.5 text-right text-[11px] text-zinc-500 whitespace-nowrap">
+          {formatRelativeTime(req.created_at)}
+        </td>
+      </tr>
+      {expanded ? (
+        <tr className="bg-zinc-950/85">
+          <td colSpan={12} className="border-t border-zinc-800/80 px-6 py-4">
+            <RequestDetailPanel
+              item={normalized}
+              shadowPair={pairedShadow}
+              onJumpToShadowPair={onJumpToShadowPair}
+            />
+          </td>
+        </tr>
+      ) : null}
+    </>
+  )
+}
+
 function PairRow({
   pair,
   priName,
   shdName,
   tpotDeltaPct,
+  primaryLog,
+  shadowLog,
   expanded,
   onToggle,
 }: {
@@ -1044,17 +1272,82 @@ function PairRow({
   priName: string
   shdName: string
   tpotDeltaPct: number | null
+  primaryLog?: RequestLog
+  shadowLog?: RequestLog
   expanded: boolean
   onToggle: () => void
 }) {
+  const [viewMode, setViewMode] = useState<'formatted' | 'json'>('formatted')
+
+  const primaryFullText =
+    (primaryLog?.response_content && primaryLog.response_content.length > 0
+      ? primaryLog.response_content
+      : pair.primary_preview) || ''
+  const shadowFullText =
+    (shadowLog?.response_content && shadowLog.response_content.length > 0
+      ? shadowLog.response_content
+      : pair.shadow_preview) || ''
+  const requestPayload = primaryLog?.request_payload ?? shadowLog?.request_payload ?? null
+  const rawPairJson = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          trace_id: pair.trace_id,
+          logical_model: pair.logical_model,
+          request_payload: requestPayload ?? { prompt_preview: pair.prompt_preview },
+          primary: {
+            endpoint: priName,
+            impl_id: pair.primary_impl_id,
+            success: pair.primary_success,
+            finish_reason: primaryLog?.finish_reason ?? undefined,
+            ttft_ms: pair.primary_ttft_ms,
+            tpot_ms: pair.primary_tpot_ms,
+            latency_s: pair.primary_latency_s,
+            completion_tokens: pair.primary_tokens,
+            error: pair.primary_error,
+            content: primaryFullText,
+            reasoning: primaryLog?.reasoning_content || undefined,
+          },
+          shadow: {
+            endpoint: shdName,
+            impl_id: pair.shadow_impl_id,
+            success: pair.shadow_success,
+            finish_reason: shadowLog?.finish_reason ?? undefined,
+            ttft_ms: pair.shadow_ttft_ms,
+            tpot_ms: pair.shadow_tpot_ms,
+            latency_s: pair.shadow_latency_s,
+            completion_tokens: pair.shadow_tokens,
+            error: pair.shadow_error,
+            content: shadowFullText,
+            reasoning: shadowLog?.reasoning_content || undefined,
+          },
+          deltas: {
+            ttft_delta_ms: pair.ttft_delta_ms,
+            tpot_delta_ms: pair.tpot_delta_ms,
+            latency_delta_s: pair.latency_delta_s,
+            token_ratio: pair.token_ratio,
+          },
+        },
+        null,
+        2,
+      ),
+    [pair, priName, shdName, primaryLog, shadowLog, requestPayload, primaryFullText, shadowFullText],
+  )
+
   return (
     <>
       <tr
         onClick={onToggle}
-        className="cursor-pointer transition hover:bg-zinc-800/40"
+        className={`cursor-pointer transition ${
+          expanded ? 'bg-zinc-800/50' : 'hover:bg-zinc-800/40'
+        }`}
       >
         <td className="px-4 py-3 text-zinc-500">
-          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-cyan-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
         </td>
         <td className="px-3 py-3 font-mono text-[11px] text-zinc-400">
           {pair.trace_id.slice(0, 12)}
@@ -1097,56 +1390,137 @@ function PairRow({
         </td>
       </tr>
       {expanded ? (
-        <tr className="bg-zinc-950/80">
-          <td colSpan={9} className="px-6 py-4">
+        <tr className="bg-zinc-950/85">
+          <td colSpan={9} className="border-t border-zinc-800/80 px-6 py-4">
             <div className="space-y-3">
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Prompt Preview
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-zinc-300">
+                    trace: {pair.trace_id}
+                  </span>
+                  <CopyButton value={pair.trace_id} className="px-1.5 py-0.5 text-[10px]" />
+                  {pair.token_ratio !== null ? (
+                    <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-zinc-400">
+                      token ratio: <span className="text-zinc-200">{pair.token_ratio.toFixed(2)}x</span>
+                    </span>
+                  ) : null}
                 </div>
-                <p className="mt-1 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2.5 text-xs text-zinc-200">
-                  {pair.prompt_preview || '(no prompt preview captured)'}
-                </p>
+                <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('formatted')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                      viewMode === 'formatted'
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>Side-by-Side</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('json')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                      viewMode === 'json'
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Code2 className="h-3 w-3" />
+                    <span>Raw JSON</span>
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="rounded-lg border border-indigo-500/30 bg-zinc-900/70 p-3">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-indigo-300">
-                      Primary: {priName} ({pair.primary_impl_id})
-                    </span>
-                    <span className="font-mono text-zinc-400">
-                      TTFT {fmtMs(pair.primary_ttft_ms)} · TPOT {fmtMs(pair.primary_tpot_ms, 2)} ·{' '}
-                      {pair.primary_tokens} tok
-                    </span>
-                  </div>
-                  {pair.primary_error ? (
-                    <p className="mt-2 font-mono text-xs text-rose-400">{pair.primary_error}</p>
-                  ) : (
-                    <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
-                      {pair.primary_preview || '(no preview)'}
-                    </p>
-                  )}
-                </div>
 
-                <div className="rounded-lg border border-cyan-500/30 bg-zinc-900/70 p-3">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-cyan-300">
-                      Shadow: {shdName} ({pair.shadow_impl_id})
-                    </span>
-                    <span className="font-mono text-zinc-400">
-                      TTFT {fmtMs(pair.shadow_ttft_ms)} · TPOT {fmtMs(pair.shadow_tpot_ms, 2)} ·{' '}
-                      {pair.shadow_tokens} tok
-                    </span>
-                  </div>
-                  {pair.shadow_error ? (
-                    <p className="mt-2 font-mono text-xs text-rose-400">{pair.shadow_error}</p>
-                  ) : (
-                    <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
-                      {pair.shadow_preview || '(no preview)'}
+              {viewMode === 'formatted' ? (
+                <>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/80 p-3">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Request Prompt
+                      </span>
+                      {pair.prompt_preview ? (
+                        <CopyButton
+                          value={pair.prompt_preview}
+                          label="Copy"
+                          className="px-2 py-0.5 text-[10px]"
+                        />
+                      ) : null}
+                    </div>
+                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
+                      {pair.prompt_preview || '(no prompt preview captured)'}
                     </p>
-                  )}
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="rounded-lg border border-indigo-500/30 bg-zinc-900/70 p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-indigo-300">
+                            Primary: {priName} ({pair.primary_impl_id})
+                          </span>
+                          <FinishReasonBadge reason={primaryLog?.finish_reason} />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-zinc-400">
+                            TTFT {fmtMs(pair.primary_ttft_ms)} · TPOT {fmtMs(pair.primary_tpot_ms, 2)} ·{' '}
+                            {fmtTokPerSec(primaryLog?.output_tok_per_s)} · {pair.primary_tokens} tok
+                          </span>
+                          {primaryFullText ? (
+                            <CopyButton value={primaryFullText} className="px-1.5 py-0.5 text-[10px]" />
+                          ) : null}
+                        </div>
+                      </div>
+                      {pair.primary_error ? (
+                        <p className="font-mono text-xs text-rose-400">{pair.primary_error}</p>
+                      ) : (
+                        <p className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-md border border-zinc-800/80 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-200">
+                          {primaryFullText || '(no response captured)'}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="rounded-lg border border-cyan-500/30 bg-zinc-900/70 p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-cyan-300">
+                            Shadow: {shdName} ({pair.shadow_impl_id})
+                          </span>
+                          <FinishReasonBadge reason={shadowLog?.finish_reason} />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-zinc-400">
+                            TTFT {fmtMs(pair.shadow_ttft_ms)} · TPOT {fmtMs(pair.shadow_tpot_ms, 2)} ·{' '}
+                            {fmtTokPerSec(shadowLog?.output_tok_per_s)} · {pair.shadow_tokens} tok
+                          </span>
+                          {shadowFullText ? (
+                            <CopyButton value={shadowFullText} className="px-1.5 py-0.5 text-[10px]" />
+                          ) : null}
+                        </div>
+                      </div>
+                      {pair.shadow_error ? (
+                        <p className="font-mono text-xs text-rose-400">{pair.shadow_error}</p>
+                      ) : (
+                        <p className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-md border border-zinc-800/80 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-200">
+                          {shadowFullText || '(no response captured)'}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/70">
+                  <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                      Shadow Pair JSON
+                    </span>
+                    <CopyButton value={rawPairJson} label="Copy JSON" className="px-2 py-0.5 text-[10px]" />
+                  </div>
+                  <pre className="max-h-80 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+                    {rawPairJson}
+                  </pre>
                 </div>
-              </div>
+              )}
             </div>
           </td>
         </tr>

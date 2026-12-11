@@ -21,6 +21,14 @@ fi
 
 cd "$REMOTE_DIR"
 
+if ! command -v vllm >/dev/null 2>&1 || [[ "${UPGRADE_VLLM:-0}" == "1" ]]; then
+  echo "=== Installing vLLM & matching PyTorch CUDA runtime first (so custom CUDA kernels match ABI) ==="
+  if ! command -v uv >/dev/null 2>&1; then
+    pip install -q uv
+  fi
+  uv pip install --system -U vllm
+fi
+
 echo "=== Detecting Remote GPU & CUDA Toolchain ==="
 nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader
 nvcc --version | tail -n 2

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Adopt an active Google Colab runtime (including one started in the browser Web UI)
+"""Adopt an active Google Colab GPU runtime (including one started in the browser Web UI)
 into colab-cli's local session store (~/.config/colab-cli/sessions.json).
 
-Multi-instance safe: when adopting without `--endpoint`, prefers active Colab runtimes
-not already bound to another active local instance session so two parallel deployments
-do not clobber the same GPU runtime.
+Multi-instance safe:
+- Ignores CPU / NONE runtimes.
+- Only treats a runtime as claimed by another local instance if that instance currently has
+  an active SSH control socket in .run/, so failed/stale session aliases never block re-use.
+- Supports `--unbind` to remove a local session alias WITHOUT disconnecting the remote Colab VM.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 from colab_cli.common import state
@@ -22,35 +25,60 @@ ACCEL_PRIORITY = {
     "L4": 2,
     "G4": 3,
     "T4": 4,
-    "V6E1": 5,
-    "V5E1": 6,
-    "NONE": 99,
 }
+
+NON_GPU_ACCELS = {"", "NONE", "CPU", "V6E1", "V5E1", "V28"}
+ROOT_DIR = Path(__file__).resolve().parent.parent
+RUN_DIR = ROOT_DIR / ".run"
+
+
+def _session_has_live_socket(session_name: str) -> bool:
+    inst_sock = RUN_DIR / "instances" / session_name / "colab-ssh.sock"
+    if inst_sock.exists():
+        return True
+    if session_name == "qwen-h100" and (RUN_DIR / "colab-ssh.sock").exists():
+        return True
+    return False
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Adopt an active Colab runtime into colab-cli.")
+    parser = argparse.ArgumentParser(description="Adopt an active Colab GPU runtime into colab-cli.")
     parser.add_argument("-s", "--name", default="qwen-h100", help="Local session name to bind.")
     parser.add_argument("--endpoint", default="", help="Specific runtime endpoint ID to adopt.")
     parser.add_argument(
+        "--unbind",
+        action="store_true",
+        help="Remove local session binding without stopping the remote Colab runtime.",
+    )
+    parser.add_argument(
         "--list-json",
         action="store_true",
-        help="Output active Colab runtime assignments as JSON and exit.",
+        help="Output active Colab GPU runtime assignments as JSON and exit.",
     )
     parser.add_argument(
         "--quiet-if-none",
         action="store_true",
-        help="Suppress output when no active sessions exist.",
+        help="Suppress output when no active GPU sessions exist.",
     )
     args = parser.parse_args()
 
-    sessions, assignments = state.sync_sessions()
+    if args.unbind:
+        try:
+            state.store.remove(args.name)
+        except Exception:
+            pass
+        return 0
+
+    sessions, all_assignments = state.sync_sessions()
+    assignments = [
+        a for a in all_assignments if a.accelerator.value.upper() not in NON_GPU_ACCELS
+    ]
 
     if args.list_json:
         bound_by_ep: dict[str, list[str]] = {}
         for sess_name, sess in sessions.items():
             ep_id = getattr(sess, "endpoint", "") or ""
-            if ep_id:
+            if ep_id and _session_has_live_socket(sess_name):
                 bound_by_ep.setdefault(ep_id, []).append(sess_name)
         items = [
             {
@@ -67,7 +95,7 @@ def main() -> int:
 
     if not assignments:
         if not args.quiet_if_none:
-            print("[adopt] No active Colab runtimes found on your account.", file=sys.stderr)
+            print("[adopt] No active Colab GPU runtimes found on your account.", file=sys.stderr)
         return 1
 
     chosen = None
@@ -75,12 +103,11 @@ def main() -> int:
         chosen = next((a for a in assignments if a.endpoint == args.endpoint), None)
         if chosen is None:
             print(
-                f"[adopt] Endpoint '{args.endpoint}' not found among active assignments.",
+                f"[adopt] GPU runtime '{args.endpoint}' is no longer active on your Colab account.",
                 file=sys.stderr,
             )
             return 1
     else:
-        # 1. Keep sticky binding if this session name already points to a live assignment
         existing = sessions.get(args.name)
         if existing:
             chosen = next((a for a in assignments if a.endpoint == existing.endpoint), None)
@@ -90,13 +117,15 @@ def main() -> int:
             claimed_by_others = {
                 sess.endpoint
                 for s_name, sess in sessions.items()
-                if s_name != args.name and sess.endpoint in active_eps
+                if s_name != args.name
+                and sess.endpoint in active_eps
+                and _session_has_live_socket(s_name)
             }
             unbound = [a for a in assignments if a.endpoint not in claimed_by_others]
             if not unbound:
                 if not args.quiet_if_none:
                     print(
-                        f"[adopt] All {len(assignments)} active Colab runtime(s) are already bound to other instances.",
+                        f"[adopt] All {len(assignments)} active Colab GPU runtime(s) already have an active tunnel.",
                         file=sys.stderr,
                     )
                 return 1

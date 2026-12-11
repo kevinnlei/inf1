@@ -49,6 +49,10 @@ import {
   fmtSec,
   formatRelativeTime,
 } from '../components/Badges'
+import {
+  ComparisonCostEstimationCard,
+  SingleCostEstimationCard,
+} from '../components/CostEstimationCard'
 
 interface LoadTestsPageProps {
   endpoints: Endpoint[]
@@ -1162,6 +1166,14 @@ function ComparisonView({ comparison }: { comparison: LoadTestComparison }) {
           </tbody>
         </table>
       </div>
+
+      {/* Estimated Token Economics & Fleet Savings */}
+      <ComparisonCostEstimationCard
+        rows={rows}
+        baselineLabel={baseline_label}
+        candidateLabel={candidate_label}
+        hardwareHint={`${baseline_label} ${candidate_label}`}
+      />
     </div>
   )
 }
@@ -1469,6 +1481,16 @@ function SingleOrGatewayView({
             </tbody>
           </table>
         </div>
+      ) : null}
+
+      {/* Estimated Token Economics ($ / 1M Tokens) */}
+      {summaries.length > 0 ? (
+        <SingleCostEstimationCard
+          summaries={summaries}
+          hardwareHint={`${run.name} ${run.endpoint_a_label ?? ''} ${
+            run.config.endpoint_a_id ? endpointById.get(run.config.endpoint_a_id)?.hardware_target ?? '' : ''
+          }`}
+        />
       ) : null}
     </div>
   )

@@ -284,6 +284,10 @@ cmd_wait() {
     fi
 
     if [[ "$ACTIVE_TRANSPORT" == "ssh" ]] && ! tunnel_active; then
+      if ! adopt_active_session; then
+        echo "Error: Remote Colab GPU runtime disconnected during startup." >&2
+        return 1
+      fi
       echo "[${elapsed}s] SSH tunnel dropped, reopening..."
       open_tunnel || true
     fi
@@ -332,6 +336,18 @@ cmd_status() {
 cmd_logs() {
   local lines="${1:-60}"
   remote_exec "tail -n $lines /tmp/vllm.log 2>/dev/null || echo 'No /tmp/vllm.log found yet.'"
+}
+
+cmd_stop_local() {
+  local kill_vllm="${1:-0}"
+  echo "Closing local SSH tunnel for '$SESSION_NAME' (keeping Colab GPU runtime alive)..."
+  if [[ "$kill_vllm" == "1" ]] && tunnel_active; then
+    ssh -S "$CONTROL_SOCKET" root@colab "pkill -f 'vllm serve' 2>/dev/null || true; pkill -f 'VLLM::EngineCore' 2>/dev/null || true; rm -f /tmp/vllm.pid" 2>/dev/null || true
+  fi
+  close_tunnel
+  rm -f "$ENDPOINT_ENV"
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/adopt_session.py" --name "$SESSION_NAME" --unbind 2>/dev/null || true
+  echo "Local tunnel closed (Colab GPU runtime left connected)."
 }
 
 cmd_stop() {
@@ -506,6 +522,10 @@ case "${1:-}" in
     ;;
   usage)
     cmd_usage
+    ;;
+  stop-local)
+    shift || true
+    cmd_stop_local "${1:-0}"
     ;;
   stop)
     cmd_stop

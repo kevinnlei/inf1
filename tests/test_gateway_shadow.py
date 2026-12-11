@@ -432,6 +432,10 @@ async def test_gateway_streaming_sse_and_non_streaming_proxy(tmp_path: Path) -> 
             assert ns_log.completion_tokens == ns_payload["usage"]["completion_tokens"]
             assert ns_log.output_tok_per_s is not None and ns_log.output_tok_per_s > 0
             assert ns_log.response_preview
+            assert ns_log.response_content
+            assert ns_log.served_model_id == ep.served_model_id
+            assert ns_log.request_payload is not None
+            assert ns_log.request_payload["max_tokens"] == 32
 
             s_log = by_trace[s_trace_id]
             assert s_log.success is True
@@ -441,5 +445,118 @@ async def test_gateway_streaming_sse_and_non_streaming_proxy(tmp_path: Path) -> 
             assert s_log.completion_tokens == usage_obj["completion_tokens"]
             assert s_log.output_tok_per_s is not None and s_log.output_tok_per_s > 0
             assert s_log.response_preview
+            assert s_log.response_content == "".join(sse_deltas)
+            assert s_log.served_model_id == ep.served_model_id
+            assert s_log.request_payload is not None
+            assert s_log.request_payload["stream"] is True
+    finally:
+        store.close()
+
+
+def test_store_migrates_legacy_request_logs_table(tmp_path: Path) -> None:
+    """Opening an older SQLite DB without payload columns migrates safely and preserves rows."""
+    import sqlite3
+    from custom_infer.core.schemas import RequestLog
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE request_logs (
+            id TEXT PRIMARY KEY,
+            trace_id TEXT NOT NULL,
+            logical_model TEXT NOT NULL,
+            endpoint_id TEXT NOT NULL,
+            endpoint_name TEXT NOT NULL,
+            impl_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            success INTEGER NOT NULL,
+            status_code INTEGER,
+            error TEXT,
+            stream INTEGER NOT NULL DEFAULT 0,
+            ttft_ms REAL,
+            tpot_ms REAL,
+            latency_s REAL NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tok_per_s REAL,
+            prompt_preview TEXT NOT NULL DEFAULT '',
+            response_preview TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO request_logs (
+            id, trace_id, logical_model, endpoint_id, endpoint_name, impl_id,
+            role, success, status_code, error, stream, ttft_ms, tpot_ms,
+            latency_s, prompt_tokens, completion_tokens, output_tok_per_s,
+            prompt_preview, response_preview, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "req_legacy1",
+            "tr_legacy1",
+            "qwen35_35b_a3b",
+            "ep_1",
+            "Legacy EP",
+            "custom_a",
+            "primary",
+            1,
+            200,
+            None,
+            1,
+            120.0,
+            3.5,
+            0.4,
+            15,
+            48,
+            120.0,
+            "Legacy prompt",
+            "Legacy preview output",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    store = ControlPlaneStore(db_path)
+    try:
+        # Insert a rich new record alongside the legacy row
+        store.record_request_log(
+            RequestLog(
+                id="req_new1",
+                trace_id="tr_new1",
+                logical_model="qwen35_35b_a3b",
+                endpoint_id="ep_1",
+                endpoint_name="Legacy EP",
+                impl_id="custom_a",
+                served_model_id="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
+                finish_reason="stop",
+                prompt_preview="New prompt",
+                response_preview="New full response",
+                request_payload={"model": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4", "max_tokens": 128},
+                response_content="New full response content beyond preview.",
+                reasoning_content="Step 1: analyze",
+                created_at="2026-01-02T00:00:00+00:00",
+            )
+        )
+        logs = store.list_request_logs(limit=10)
+        assert len(logs) == 2
+        by_id = {r.id: r for r in logs}
+        assert by_id["req_legacy1"].prompt_preview == "Legacy prompt"
+        assert by_id["req_legacy1"].response_preview == "Legacy preview output"
+        assert by_id["req_legacy1"].request_payload is None
+        assert by_id["req_legacy1"].response_content == ""
+
+        assert by_id["req_new1"].served_model_id == "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4"
+        assert by_id["req_new1"].finish_reason == "stop"
+        assert by_id["req_new1"].request_payload == {
+            "model": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
+            "max_tokens": 128,
+        }
+        assert by_id["req_new1"].response_content == "New full response content beyond preview."
+        assert by_id["req_new1"].reasoning_content == "Step 1: analyze"
     finally:
         store.close()

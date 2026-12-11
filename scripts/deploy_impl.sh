@@ -202,7 +202,8 @@ elif [[ "$MODE" == "colab" ]]; then
     bash "$COLAB_CTL" --instance "$INSTANCE" deploy "$BUILD_CUDA"
     bash "$COLAB_CTL" --instance "$INSTANCE" restart custom 1
   else
-    bash "$COLAB_CTL" --instance "$INSTANCE" start
+    bash "$COLAB_CTL" --instance "$INSTANCE" deploy 0
+    bash "$COLAB_CTL" --instance "$INSTANCE" restart "$SERVE_MODE" 1
   fi
 
   ENDPOINT_ENV="$ROOT_DIR/.run/instances/${INSTANCE}/endpoint.env"

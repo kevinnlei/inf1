@@ -30,9 +30,11 @@ from custom_infer.core.schemas import (
 from custom_infer.core.store import ControlPlaneStore
 from custom_infer.gateway.health import HealthMonitor, auth_headers, emit_event
 from custom_infer.gateway.shadow import (
+    MAX_CAPTURE_CHARS,
     ShadowDispatcher,
     compute_tpot_ms,
     estimate_tokens,
+    extract_finish_reason,
     extract_prompt_preview,
 )
 
@@ -437,6 +439,7 @@ class GatewayRouter:
                 endpoint_id=primary_ep.id,
                 endpoint_name=primary_ep.name,
                 impl_id=primary_ep.impl_id,
+                served_model_id=primary_ep.served_model_id,
                 role="primary",
                 success=False,
                 status_code=502,
@@ -444,6 +447,7 @@ class GatewayRouter:
                 stream=True,
                 latency_s=latency_s,
                 prompt_preview=prompt_preview,
+                request_payload=upstream_body,
             )
             await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
             return JSONResponse(
@@ -468,6 +472,7 @@ class GatewayRouter:
                 endpoint_id=primary_ep.id,
                 endpoint_name=primary_ep.name,
                 impl_id=primary_ep.impl_id,
+                served_model_id=primary_ep.served_model_id,
                 role="primary",
                 success=False,
                 status_code=upstream_resp.status_code,
@@ -475,6 +480,7 @@ class GatewayRouter:
                 stream=True,
                 latency_s=latency_s,
                 prompt_preview=prompt_preview,
+                request_payload=upstream_body,
             )
             await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
             return Response(
@@ -493,6 +499,7 @@ class GatewayRouter:
             content_chars = 0
             reasoning_chars = 0
             usage_data: dict[str, Any] | None = None
+            finish_reason: str | None = None
             preview_parts: list[str] = []
             preview_len = 0
             reasoning_preview_parts: list[str] = []
@@ -502,7 +509,7 @@ class GatewayRouter:
 
             def _process_line(line: str) -> None:
                 nonlocal first_token_time, prev_token_time, stream_chunks
-                nonlocal content_chars, reasoning_chars, usage_data
+                nonlocal content_chars, reasoning_chars, usage_data, finish_reason
                 nonlocal preview_len, reasoning_preview_len
 
                 parsed = parse_sse_data_line(line)
@@ -510,6 +517,9 @@ class GatewayRouter:
                     return
                 if isinstance(parsed.get("usage"), dict):
                     usage_data = parsed["usage"]
+                fr = extract_finish_reason(parsed)
+                if fr is not None:
+                    finish_reason = fr
                 content_str, reasoning_str = extract_delta_text(parsed)
                 if content_str or reasoning_str:
                     now = time.perf_counter()
@@ -521,10 +531,10 @@ class GatewayRouter:
                     stream_chunks += 1
                     content_chars += len(content_str)
                     reasoning_chars += len(reasoning_str)
-                    if content_str and preview_len < 500:
+                    if content_str and preview_len < MAX_CAPTURE_CHARS:
                         preview_parts.append(content_str)
                         preview_len += len(content_str)
-                    if reasoning_str and reasoning_preview_len < 500:
+                    if reasoning_str and reasoning_preview_len < MAX_CAPTURE_CHARS:
                         reasoning_preview_parts.append(reasoning_str)
                         reasoning_preview_len += len(reasoning_str)
 
@@ -592,11 +602,9 @@ class GatewayRouter:
                     if latency_s > 0 and completion_tokens > 0
                     else None
                 )
-                response_preview = (
-                    "".join(preview_parts)
-                    if preview_parts
-                    else "".join(reasoning_preview_parts)
-                )[:500]
+                full_content = "".join(preview_parts)[:MAX_CAPTURE_CHARS]
+                full_reasoning = "".join(reasoning_preview_parts)[:MAX_CAPTURE_CHARS]
+                response_preview = (full_content or full_reasoning)[:500]
 
                 log = RequestLog(
                     trace_id=trace_id,
@@ -604,9 +612,11 @@ class GatewayRouter:
                     endpoint_id=primary_ep.id,
                     endpoint_name=primary_ep.name,
                     impl_id=primary_ep.impl_id,
+                    served_model_id=primary_ep.served_model_id,
                     role="primary",
                     success=success,
                     status_code=upstream_resp.status_code,
+                    finish_reason=finish_reason,
                     error=stream_error,
                     stream=True,
                     ttft_ms=ttft_ms,
@@ -617,6 +627,9 @@ class GatewayRouter:
                     output_tok_per_s=tps,
                     prompt_preview=prompt_preview,
                     response_preview=response_preview,
+                    request_payload=upstream_body,
+                    response_content=full_content,
+                    reasoning_content=full_reasoning,
                 )
                 try:
                     await asyncio.shield(
@@ -670,6 +683,7 @@ class GatewayRouter:
                 endpoint_id=primary_ep.id,
                 endpoint_name=primary_ep.name,
                 impl_id=primary_ep.impl_id,
+                served_model_id=primary_ep.served_model_id,
                 role="primary",
                 success=False,
                 status_code=502,
@@ -677,6 +691,7 @@ class GatewayRouter:
                 stream=False,
                 latency_s=latency_s,
                 prompt_preview=prompt_preview,
+                request_payload=upstream_body,
             )
             await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
             return JSONResponse(
@@ -689,6 +704,8 @@ class GatewayRouter:
         success = upstream_resp.status_code == 200
         error_msg: str | None = None
         response_text = ""
+        reasoning_text = ""
+        finish_reason: str | None = None
         prompt_tokens = 0
         completion_tokens = 0
 
@@ -701,6 +718,7 @@ class GatewayRouter:
             parsed_json = None
 
         if success and parsed_json is not None:
+            finish_reason = extract_finish_reason(parsed_json)
             choices = parsed_json.get("choices")
             if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 msg = choices[0].get("message")
@@ -709,8 +727,8 @@ class GatewayRouter:
                     reasoning = msg.get("reasoning") or msg.get("reasoning_content")
                     if isinstance(content, str) and content:
                         response_text = content
-                    elif isinstance(reasoning, str) and reasoning:
-                        response_text = reasoning
+                    if isinstance(reasoning, str) and reasoning:
+                        reasoning_text = reasoning
             usage = parsed_json.get("usage")
             if isinstance(usage, dict):
                 pt = usage.get("prompt_tokens")
@@ -722,7 +740,7 @@ class GatewayRouter:
             if prompt_tokens == 0:
                 prompt_tokens = estimate_messages_tokens(messages)
             if completion_tokens == 0:
-                completion_tokens = estimate_tokens(response_text)
+                completion_tokens = estimate_tokens(response_text or reasoning_text)
         elif not success:
             snippet = upstream_resp.text.strip().replace("\n", " ")[:200]
             error_msg = (
@@ -736,15 +754,18 @@ class GatewayRouter:
             if success and latency_s > 0 and completion_tokens > 0
             else None
         )
+        preview_text = response_text or reasoning_text
         log = RequestLog(
             trace_id=trace_id,
             logical_model=logical_model,
             endpoint_id=primary_ep.id,
             endpoint_name=primary_ep.name,
             impl_id=primary_ep.impl_id,
+            served_model_id=primary_ep.served_model_id,
             role="primary",
             success=success,
             status_code=upstream_resp.status_code,
+            finish_reason=finish_reason,
             error=error_msg,
             stream=False,
             ttft_ms=None,
@@ -754,7 +775,10 @@ class GatewayRouter:
             completion_tokens=completion_tokens,
             output_tok_per_s=tps,
             prompt_preview=prompt_preview,
-            response_preview=response_text[:500],
+            response_preview=preview_text[:500],
+            request_payload=upstream_body,
+            response_content=response_text[:MAX_CAPTURE_CHARS],
+            reasoning_content=reasoning_text[:MAX_CAPTURE_CHARS],
         )
         await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
 
@@ -816,6 +840,7 @@ class GatewayRouter:
         itls_s: list[float] = []
         stream_chunks = 0
         usage_data: dict[str, Any] | None = None
+        finish_reason: str | None = None
         status_code: int | None = None
 
         try:
@@ -836,6 +861,7 @@ class GatewayRouter:
                         endpoint_id=primary_ep.id,
                         endpoint_name=primary_ep.name,
                         impl_id=primary_ep.impl_id,
+                        served_model_id=primary_ep.served_model_id,
                         role="primary",
                         success=False,
                         status_code=resp.status_code,
@@ -843,6 +869,7 @@ class GatewayRouter:
                         stream=True,
                         latency_s=round(latency_s, 4),
                         prompt_preview=prompt_preview,
+                        request_payload=payload,
                     )
                     await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
                     raise RuntimeError(f"Primary endpoint '{primary_ep.name}' failed: {err_msg}")
@@ -851,6 +878,8 @@ class GatewayRouter:
                 if "application/json" in content_type and "text/event-stream" not in content_type:
                     raw = await resp.aread()
                     data = resp.json() if raw else {}
+                    if isinstance(data, dict):
+                        finish_reason = extract_finish_reason(data)
                     choices = data.get("choices") if isinstance(data, dict) else None
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                         msg = choices[0].get("message")
@@ -871,6 +900,9 @@ class GatewayRouter:
                             break
                         if isinstance(parsed.get("usage"), dict):
                             usage_data = parsed["usage"]
+                        fr = extract_finish_reason(parsed)
+                        if fr is not None:
+                            finish_reason = fr
                         content_str, reasoning_str = extract_delta_text(parsed)
                         if content_str or reasoning_str:
                             now = time.perf_counter()
@@ -895,6 +927,7 @@ class GatewayRouter:
                 endpoint_id=primary_ep.id,
                 endpoint_name=primary_ep.name,
                 impl_id=primary_ep.impl_id,
+                served_model_id=primary_ep.served_model_id,
                 role="primary",
                 success=False,
                 status_code=status_code,
@@ -902,6 +935,7 @@ class GatewayRouter:
                 stream=True,
                 latency_s=round(latency_s, 4),
                 prompt_preview=prompt_preview,
+                request_payload=payload,
             )
             await self._finalize_primary_log(log=log, shadow_triggered=shadow_triggered)
             raise RuntimeError(f"Primary endpoint '{primary_ep.name}' failed: {err_msg}") from exc
@@ -952,9 +986,11 @@ class GatewayRouter:
             endpoint_id=primary_ep.id,
             endpoint_name=primary_ep.name,
             impl_id=primary_ep.impl_id,
+            served_model_id=primary_ep.served_model_id,
             role="primary",
             success=True,
             status_code=status_code or 200,
+            finish_reason=finish_reason,
             stream=True,
             ttft_ms=ttft_ms,
             tpot_ms=tpot_ms,
@@ -964,6 +1000,9 @@ class GatewayRouter:
             output_tok_per_s=tps,
             prompt_preview=prompt_preview,
             response_preview=preview,
+            request_payload=payload,
+            response_content=content_text[:MAX_CAPTURE_CHARS],
+            reasoning_content=reasoning_text[:MAX_CAPTURE_CHARS],
         )
         shadow_pair = await self._finalize_primary_log(
             log=log,
@@ -981,6 +1020,9 @@ class GatewayRouter:
             primary_endpoint_id=primary_ep.id,
             primary_endpoint_name=primary_ep.name,
             primary_impl_id=primary_ep.impl_id,
+            served_model_id=primary_ep.served_model_id,
+            finish_reason=finish_reason,
+            request_payload=payload,
             content=content_text,
             reasoning=reasoning_text,
             ttft_ms=ttft_ms,

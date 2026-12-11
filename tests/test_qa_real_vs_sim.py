@@ -8,8 +8,15 @@ import httpx
 import pytest
 
 from custom_infer.control_plane.app import create_app
-from custom_infer.core.schemas import DeployJob, EndpointCreate
+from custom_infer.core.schemas import (
+    ColabRuntimeInfo,
+    ColabStatusResponse,
+    DeployJob,
+    DeployRequest,
+    EndpointCreate,
+)
 from custom_infer.core.store import ControlPlaneStore
+from custom_infer.deploy.manager import DeploymentManager
 from custom_infer.gateway.health import HealthMonitor
 from contextlib import asynccontextmanager
 import socket
@@ -177,3 +184,108 @@ async def test_deploy_creates_immediate_starting_endpoint_and_stop_sims_purges(
             assert purge_resp.status_code == 200
             assert purge_resp.json()["purged"] == 1
             assert (await client.get("/api/endpoints")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_colab_strict_one_model_per_gpu_and_a100_80gb_profile_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict 1-to-1 Colab GPU lock blocks duplicate assignment, rejects 24GB L4 for 35B, and matches A100 HIGH_RAM -> a100_80gb."""
+    store = ControlPlaneStore(tmp_path / "hw_lock.db")
+    try:
+        mgr = DeploymentManager(store=store)
+
+        async def fake_colab_status() -> ColabStatusResponse:
+            owners = mgr._active_colab_runtime_owners()
+            rts = [
+                ColabRuntimeInfo(
+                    endpoint="gpu-a100-hm-test",
+                    accelerator="A100",
+                    machine_shape="HIGH_RAM",
+                    variant="GPU",
+                ),
+                ColabRuntimeInfo(
+                    endpoint="gpu-a100-s-test",
+                    accelerator="A100",
+                    machine_shape="STANDARD",
+                    variant="GPU",
+                ),
+                ColabRuntimeInfo(
+                    endpoint="gpu-l4-s-test",
+                    accelerator="L4",
+                    machine_shape="STANDARD",
+                    variant="GPU",
+                ),
+            ]
+            for r in rts:
+                if r.endpoint in owners:
+                    r.assigned_endpoint_id = owners[r.endpoint].id
+                    r.assigned_endpoint_name = owners[r.endpoint].name
+                    r.assigned_endpoint_status = owners[r.endpoint].status
+            return ColabStatusResponse(cli_installed=True, authenticated=True, active_runtimes=rts)
+
+        async def noop_deploy_colab(job, req, impl_meta, port, endpoint_id) -> None:
+            await asyncio.sleep(0.01)
+
+        monkeypatch.setattr(mgr, "get_colab_status", fake_colab_status)
+        monkeypatch.setattr(mgr, "_deploy_colab", noop_deploy_colab)
+
+        # 1. 24GB L4 is rejected for 35B
+        with pytest.raises(ValueError, match="<=24 GB VRAM"):
+            await mgr.start_deploy(
+                DeployRequest(
+                    impl_key="qwen35_35b_a3b/custom_a",
+                    deploy_mode="colab",
+                    colab_runtime_endpoint="gpu-l4-s-test",
+                )
+            )
+
+        # 2. Deploy custom_a to A100 HIGH_RAM -> auto-selects a100_80gb profile & locks GPU
+        job1 = await mgr.start_deploy(
+            DeployRequest(
+                impl_key="qwen35_35b_a3b/custom_a",
+                deploy_mode="colab",
+                hardware_target="a100_40gb",
+                colab_runtime_endpoint="gpu-a100-hm-test",
+            )
+        )
+        assert job1.hardware_target == "a100_80gb"
+        ep1 = store.get_endpoint(job1.endpoint_id or "", include_metrics=False)
+        assert ep1 is not None
+        assert ep1.hardware_target == "a100_80gb"
+        assert ep1.metadata.get("colab_runtime_endpoint") == "gpu-a100-hm-test"
+
+        # 3. Attempting to deploy a second model to the same A100 HIGH_RAM is rejected
+        with pytest.raises(ValueError, match="already taken"):
+            await mgr.start_deploy(
+                DeployRequest(
+                    impl_key="qwen35_35b_a3b/vllm_stock",
+                    deploy_mode="colab",
+                    colab_runtime_endpoint="gpu-a100-hm-test",
+                )
+            )
+
+        # 4. Auto-select picks the remaining untaken A100 STANDARD (a100_40gb)
+        job2 = await mgr.start_deploy(
+            DeployRequest(
+                impl_key="qwen35_35b_a3b/vllm_stock",
+                deploy_mode="colab",
+            )
+        )
+        assert job2.hardware_target == "a100_40gb"
+        ep2 = store.get_endpoint(job2.endpoint_id or "", include_metrics=False)
+        assert ep2 is not None
+        assert ep2.metadata.get("colab_runtime_endpoint") == "gpu-a100-s-test"
+
+        # 5. With both A100s taken (and only 24GB L4 left), a 3rd deploy is rejected
+        with pytest.raises(ValueError, match="<=24 GB VRAM"):
+            await mgr.start_deploy(
+                DeployRequest(
+                    impl_key="qwen35_35b_a3b/custom_a",
+                    deploy_mode="colab",
+                )
+            )
+    finally:
+        await mgr.shutdown()
+        store.close()
+

@@ -57,6 +57,59 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
 
 
+MAX_STORED_CONTENT_CHARS = 16_000
+MAX_STORED_PAYLOAD_CHARS = 16_000
+
+
+def _serialize_request_payload(payload: dict[str, Any] | None) -> str | None:
+    """Serialize a request payload to bounded valid JSON for SQLite storage."""
+    if payload is None:
+        return None
+    try:
+        raw = json.dumps(payload, default=str)
+    except Exception:
+        return None
+    if len(raw) <= MAX_STORED_PAYLOAD_CHARS:
+        return raw
+    # Truncate oversized message contents while keeping valid JSON structure
+    slim: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k == "messages" and isinstance(v, list):
+            slim_msgs: list[Any] = []
+            for msg in v[:20]:
+                if isinstance(msg, dict):
+                    msg_copy = dict(msg)
+                    content = msg_copy.get("content")
+                    if isinstance(content, str) and len(content) > 2000:
+                        msg_copy["content"] = content[:2000] + "… [truncated]"
+                    slim_msgs.append(msg_copy)
+                else:
+                    slim_msgs.append(msg)
+            slim[k] = slim_msgs
+        elif isinstance(v, str) and len(v) > 2000:
+            slim[k] = v[:2000] + "… [truncated]"
+        else:
+            slim[k] = v
+    slim["_truncated"] = True
+    try:
+        out = json.dumps(slim, default=str)
+        if len(out) <= MAX_STORED_PAYLOAD_CHARS:
+            return out
+    except Exception:
+        pass
+    return json.dumps({"model": payload.get("model"), "_truncated": True})
+
+
+def _parse_json_dict(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else None
+    except Exception:
+        return None
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS endpoints (
     id TEXT PRIMARY KEY,
@@ -96,9 +149,11 @@ CREATE TABLE IF NOT EXISTS request_logs (
     endpoint_id TEXT NOT NULL,
     endpoint_name TEXT NOT NULL,
     impl_id TEXT NOT NULL,
+    served_model_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     success INTEGER NOT NULL,
     status_code INTEGER,
+    finish_reason TEXT,
     error TEXT,
     stream INTEGER NOT NULL DEFAULT 0,
     ttft_ms REAL,
@@ -109,6 +164,9 @@ CREATE TABLE IF NOT EXISTS request_logs (
     output_tok_per_s REAL,
     prompt_preview TEXT NOT NULL DEFAULT '',
     response_preview TEXT NOT NULL DEFAULT '',
+    request_payload_json TEXT,
+    response_content TEXT NOT NULL DEFAULT '',
+    reasoning_content TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -200,7 +258,27 @@ class ControlPlaneStore:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema_unlocked()
             self._conn.commit()
+
+    def _migrate_schema_unlocked(self) -> None:
+        """Apply idempotent ALTER TABLE migrations for existing SQLite databases."""
+        existing_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(request_logs)").fetchall()
+        }
+        migrations: list[tuple[str, str]] = [
+            ("served_model_id", "TEXT NOT NULL DEFAULT ''"),
+            ("finish_reason", "TEXT"),
+            ("request_payload_json", "TEXT"),
+            ("response_content", "TEXT NOT NULL DEFAULT ''"),
+            ("reasoning_content", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                self._conn.execute(
+                    f"ALTER TABLE request_logs ADD COLUMN {col_name} {col_def}"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -507,10 +585,12 @@ class ControlPlaneStore:
                 """
                 INSERT INTO request_logs (
                     id, trace_id, logical_model, endpoint_id, endpoint_name, impl_id,
-                    role, success, status_code, error, stream, ttft_ms, tpot_ms,
-                    latency_s, prompt_tokens, completion_tokens, output_tok_per_s,
-                    prompt_preview, response_preview, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    served_model_id, role, success, status_code, finish_reason, error,
+                    stream, ttft_ms, tpot_ms, latency_s, prompt_tokens,
+                    completion_tokens, output_tok_per_s, prompt_preview,
+                    response_preview, request_payload_json, response_content,
+                    reasoning_content, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     log.id,
@@ -519,9 +599,11 @@ class ControlPlaneStore:
                     log.endpoint_id,
                     log.endpoint_name,
                     log.impl_id,
+                    log.served_model_id,
                     log.role,
                     int(log.success),
                     log.status_code,
+                    log.finish_reason,
                     log.error,
                     int(log.stream),
                     log.ttft_ms,
@@ -532,6 +614,9 @@ class ControlPlaneStore:
                     log.output_tok_per_s,
                     log.prompt_preview[:300],
                     log.response_preview[:500],
+                    _serialize_request_payload(log.request_payload),
+                    log.response_content[:MAX_STORED_CONTENT_CHARS],
+                    log.reasoning_content[:MAX_STORED_CONTENT_CHARS],
                     log.created_at,
                 ),
             )
@@ -571,9 +656,11 @@ class ControlPlaneStore:
                 endpoint_id=r["endpoint_id"],
                 endpoint_name=r["endpoint_name"],
                 impl_id=r["impl_id"],
+                served_model_id=r["served_model_id"] or "",
                 role=r["role"],
                 success=bool(r["success"]),
                 status_code=r["status_code"],
+                finish_reason=r["finish_reason"],
                 error=r["error"],
                 stream=bool(r["stream"]),
                 ttft_ms=r["ttft_ms"],
@@ -584,6 +671,9 @@ class ControlPlaneStore:
                 output_tok_per_s=r["output_tok_per_s"],
                 prompt_preview=r["prompt_preview"],
                 response_preview=r["response_preview"],
+                request_payload=_parse_json_dict(r["request_payload_json"]),
+                response_content=r["response_content"] or "",
+                reasoning_content=r["reasoning_content"] or "",
                 created_at=r["created_at"],
             )
             for r in rows

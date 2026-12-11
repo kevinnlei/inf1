@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 MAX_PENDING_TRACES = 512
 PENDING_TTL_SECONDS = 300.0
 MAX_COMPLETED_CACHE = 256
+MAX_CAPTURE_CHARS = 16_000
+
+
+def extract_finish_reason(parsed: dict[str, Any]) -> str | None:
+    """Extract non-empty finish_reason from an OpenAI chat completion chunk or response."""
+    choices = parsed.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        fr = choices[0].get("finish_reason")
+        if isinstance(fr, str) and fr:
+            return fr
+    return None
 
 
 def estimate_tokens(text: str) -> int:
@@ -258,6 +269,7 @@ class ShadowDispatcher:
                 endpoint_id=shadow_endpoint.id,
                 endpoint_name=shadow_endpoint.name,
                 impl_id=shadow_endpoint.impl_id,
+                served_model_id=shadow_endpoint.served_model_id,
                 role="shadow",
                 success=False,
                 status_code=None,
@@ -265,6 +277,7 @@ class ShadowDispatcher:
                 stream=True,
                 latency_s=0.0,
                 prompt_preview=resolved_preview[:300],
+                request_payload=payload,
             )
             self.store.record_request_log(dropped_log)
             pair = self._store_shadow_and_try_pair(trace_id, dropped_log)
@@ -323,6 +336,7 @@ class ShadowDispatcher:
                     endpoint_id=shadow_endpoint.id,
                     endpoint_name=shadow_endpoint.name,
                     impl_id=shadow_endpoint.impl_id,
+                    served_model_id=shadow_endpoint.served_model_id,
                     role="shadow",
                     success=False,
                     status_code=None,
@@ -330,6 +344,7 @@ class ShadowDispatcher:
                     stream=True,
                     latency_s=0.0,
                     prompt_preview=prompt_preview[:300],
+                    request_payload=payload,
                 )
                 self.store.record_request_log(dropped_log)
                 await emit_event(self.event_bus, "request_logged", dropped_log.model_dump())
@@ -360,6 +375,7 @@ class ShadowDispatcher:
                 endpoint_id=shadow_endpoint.id,
                 endpoint_name=shadow_endpoint.name,
                 impl_id=shadow_endpoint.impl_id,
+                served_model_id=shadow_endpoint.served_model_id,
                 role="shadow",
                 success=False,
                 status_code=None,
@@ -367,6 +383,7 @@ class ShadowDispatcher:
                 stream=True,
                 latency_s=0.0,
                 prompt_preview=prompt_preview[:300],
+                request_payload=payload,
             )
             self.store.record_request_log(err_log)
             await emit_event(self.event_bus, "request_logged", err_log.model_dump())
@@ -431,6 +448,7 @@ class ShadowDispatcher:
                         endpoint_id=shadow_endpoint.id,
                         endpoint_name=shadow_endpoint.name,
                         impl_id=shadow_endpoint.impl_id,
+                        served_model_id=shadow_endpoint.served_model_id,
                         role="shadow",
                         success=False,
                         status_code=resp.status_code,
@@ -438,6 +456,7 @@ class ShadowDispatcher:
                         stream=True,
                         latency_s=latency_s,
                         prompt_preview=prompt_preview[:300],
+                        request_payload=shadow_body,
                     )
 
                 content_type = resp.headers.get("content-type", "").lower()
@@ -447,16 +466,17 @@ class ShadowDispatcher:
                     latency_s = round(max(0.0, time.perf_counter() - start_time), 4)
                     data = resp.json() if raw else {}
                     content_text = ""
+                    reasoning_text = ""
+                    finish_reason = extract_finish_reason(data) if isinstance(data, dict) else None
                     choices = data.get("choices") if isinstance(data, dict) else None
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                         msg = choices[0].get("message")
                         if isinstance(msg, dict):
-                            content_text = str(
-                                msg.get("content")
-                                or msg.get("reasoning")
-                                or msg.get("reasoning_content")
-                                or ""
-                            )
+                            if isinstance(msg.get("content"), str):
+                                content_text = msg["content"]
+                            r_val = msg.get("reasoning") or msg.get("reasoning_content")
+                            if isinstance(r_val, str):
+                                reasoning_text = r_val
                     usage = data.get("usage") if isinstance(data, dict) else None
                     prompt_tokens = 0
                     completion_tokens = 0
@@ -470,28 +490,34 @@ class ShadowDispatcher:
                     if prompt_tokens == 0:
                         prompt_tokens = estimate_messages_tokens(messages)
                     if completion_tokens == 0:
-                        completion_tokens = estimate_tokens(content_text)
+                        completion_tokens = estimate_tokens(content_text or reasoning_text)
                     tps = (
                         round(completion_tokens / latency_s, 2)
                         if latency_s > 0 and completion_tokens > 0
                         else None
                     )
+                    preview_text = content_text or reasoning_text
                     return RequestLog(
                         trace_id=trace_id,
                         logical_model=logical_model,
                         endpoint_id=shadow_endpoint.id,
                         endpoint_name=shadow_endpoint.name,
                         impl_id=shadow_endpoint.impl_id,
+                        served_model_id=shadow_endpoint.served_model_id,
                         role="shadow",
                         success=True,
                         status_code=resp.status_code,
+                        finish_reason=finish_reason,
                         stream=False,
                         latency_s=latency_s,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         output_tok_per_s=tps,
                         prompt_preview=prompt_preview[:300],
-                        response_preview=content_text[:500],
+                        response_preview=preview_text[:500],
+                        request_payload=shadow_body,
+                        response_content=content_text[:MAX_CAPTURE_CHARS],
+                        reasoning_content=reasoning_text[:MAX_CAPTURE_CHARS],
                     )
 
                 # Standard SSE streaming path
@@ -502,6 +528,7 @@ class ShadowDispatcher:
                 content_chars = 0
                 reasoning_chars = 0
                 usage_data: dict[str, Any] | None = None
+                finish_reason: str | None = None
                 preview_parts: list[str] = []
                 preview_len = 0
                 reasoning_preview_parts: list[str] = []
@@ -516,6 +543,9 @@ class ShadowDispatcher:
 
                     if isinstance(parsed.get("usage"), dict):
                         usage_data = parsed["usage"]
+                    fr = extract_finish_reason(parsed)
+                    if fr is not None:
+                        finish_reason = fr
 
                     content_str, reasoning_str = extract_delta_text(parsed)
                     if content_str or reasoning_str:
@@ -528,10 +558,10 @@ class ShadowDispatcher:
                         stream_chunks += 1
                         content_chars += len(content_str)
                         reasoning_chars += len(reasoning_str)
-                        if content_str and preview_len < 500:
+                        if content_str and preview_len < MAX_CAPTURE_CHARS:
                             preview_parts.append(content_str)
                             preview_len += len(content_str)
-                        if reasoning_str and reasoning_preview_len < 500:
+                        if reasoning_str and reasoning_preview_len < MAX_CAPTURE_CHARS:
                             reasoning_preview_parts.append(reasoning_str)
                             reasoning_preview_len += len(reasoning_str)
 
@@ -570,11 +600,9 @@ class ShadowDispatcher:
                     if latency_s > 0 and completion_tokens > 0
                     else None
                 )
-                response_preview = (
-                    "".join(preview_parts)
-                    if preview_parts
-                    else "".join(reasoning_preview_parts)
-                )[:500]
+                full_content = "".join(preview_parts)[:MAX_CAPTURE_CHARS]
+                full_reasoning = "".join(reasoning_preview_parts)[:MAX_CAPTURE_CHARS]
+                response_preview = (full_content or full_reasoning)[:500]
 
                 return RequestLog(
                     trace_id=trace_id,
@@ -582,9 +610,11 @@ class ShadowDispatcher:
                     endpoint_id=shadow_endpoint.id,
                     endpoint_name=shadow_endpoint.name,
                     impl_id=shadow_endpoint.impl_id,
+                    served_model_id=shadow_endpoint.served_model_id,
                     role="shadow",
                     success=True,
                     status_code=resp.status_code,
+                    finish_reason=finish_reason,
                     stream=True,
                     ttft_ms=ttft_ms,
                     tpot_ms=tpot_ms,
@@ -594,6 +624,9 @@ class ShadowDispatcher:
                     output_tok_per_s=tps,
                     prompt_preview=prompt_preview[:300],
                     response_preview=response_preview,
+                    request_payload=shadow_body,
+                    response_content=full_content,
+                    reasoning_content=full_reasoning,
                 )
         except httpx.TimeoutException as exc:
             latency_s = round(max(0.0, time.perf_counter() - start_time), 4)
@@ -603,6 +636,7 @@ class ShadowDispatcher:
                 endpoint_id=shadow_endpoint.id,
                 endpoint_name=shadow_endpoint.name,
                 impl_id=shadow_endpoint.impl_id,
+                served_model_id=shadow_endpoint.served_model_id,
                 role="shadow",
                 success=False,
                 status_code=None,
@@ -610,6 +644,7 @@ class ShadowDispatcher:
                 stream=True,
                 latency_s=latency_s,
                 prompt_preview=prompt_preview[:300],
+                request_payload=shadow_body,
             )
         except (httpx.HTTPError, OSError) as exc:
             latency_s = round(max(0.0, time.perf_counter() - start_time), 4)
@@ -619,6 +654,7 @@ class ShadowDispatcher:
                 endpoint_id=shadow_endpoint.id,
                 endpoint_name=shadow_endpoint.name,
                 impl_id=shadow_endpoint.impl_id,
+                served_model_id=shadow_endpoint.served_model_id,
                 role="shadow",
                 success=False,
                 status_code=None,
@@ -626,6 +662,7 @@ class ShadowDispatcher:
                 stream=True,
                 latency_s=latency_s,
                 prompt_preview=prompt_preview[:300],
+                request_payload=shadow_body,
             )
         finally:
             if owns_client:

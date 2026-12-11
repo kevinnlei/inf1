@@ -191,9 +191,11 @@ class RequestLog(BaseModel):
     endpoint_id: str
     endpoint_name: str = ""
     impl_id: str = ""
+    served_model_id: str = ""
     role: Literal["primary", "shadow"] = "primary"
     success: bool = True
     status_code: int | None = 200
+    finish_reason: str | None = None
     error: str | None = None
     stream: bool = False
     ttft_ms: float | None = None
@@ -204,6 +206,9 @@ class RequestLog(BaseModel):
     output_tok_per_s: float | None = None
     prompt_preview: str = ""
     response_preview: str = ""
+    request_payload: dict[str, Any] | None = None
+    response_content: str = ""
+    reasoning_content: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -331,6 +336,9 @@ class ColabRuntimeInfo(BaseModel):
     machine_shape: str = ""
     variant: str = "GPU"
     bound_sessions: list[str] = Field(default_factory=list)
+    assigned_endpoint_id: str | None = None
+    assigned_endpoint_name: str | None = None
+    assigned_endpoint_status: str | None = None
 
 
 class ColabStatusResponse(BaseModel):
@@ -369,6 +377,9 @@ class PlaygroundResponse(BaseModel):
     primary_endpoint_id: str
     primary_endpoint_name: str
     primary_impl_id: str
+    served_model_id: str = ""
+    finish_reason: str | None = None
+    request_payload: dict[str, Any] | None = None
     content: str
     reasoning: str = ""
     ttft_ms: float | None = None

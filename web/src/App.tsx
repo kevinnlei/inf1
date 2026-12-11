@@ -34,6 +34,8 @@ export function App() {
   const [loadTestEventTick, setLoadTestEventTick] = useState(0)
 
   const refreshTimerRef = useRef<number | null>(null)
+  const inFlightRef = useRef(false)
+  const pendingRefreshRef = useRef(false)
 
   const gatewayUrl = useMemo(() => {
     if (typeof window === 'undefined') return 'http://127.0.0.1:8080/v1'
@@ -54,6 +56,11 @@ export function App() {
   }, [])
 
   const refreshCore = useCallback(async () => {
+    if (inFlightRef.current) {
+      pendingRefreshRef.current = true
+      return
+    }
+    inFlightRef.current = true
     setRefreshing(true)
     try {
       const [h, eps, impls, mdls, jobs] = await Promise.all([
@@ -76,7 +83,12 @@ export function App() {
           : 'Control plane API unreachable',
       )
     } finally {
+      inFlightRef.current = false
       setRefreshing(false)
+      if (pendingRefreshRef.current) {
+        pendingRefreshRef.current = false
+        window.setTimeout(() => void refreshCore(), 400)
+      }
     }
   }, [])
 
@@ -85,7 +97,7 @@ export function App() {
     refreshTimerRef.current = window.setTimeout(() => {
       refreshTimerRef.current = null
       void refreshCore()
-    }, 250)
+    }, 850)
   }, [refreshCore])
 
   useEffect(() => {

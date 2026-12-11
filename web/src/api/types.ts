@@ -23,6 +23,9 @@ export interface ColabRuntimeInfo {
   machine_shape: string
   variant: string
   bound_sessions: string[]
+  assigned_endpoint_id?: string | null
+  assigned_endpoint_name?: string | null
+  assigned_endpoint_status?: string | null
 }
 
 export interface ColabStatusResponse {
@@ -158,9 +161,11 @@ export interface RequestLog {
   endpoint_id: string
   endpoint_name: string
   impl_id: string
+  served_model_id?: string
   role: 'primary' | 'shadow'
   success: boolean
   status_code: number | null
+  finish_reason?: string | null
   error: string | null
   stream: boolean
   ttft_ms: number | null
@@ -171,6 +176,9 @@ export interface RequestLog {
   output_tok_per_s: number | null
   prompt_preview: string
   response_preview: string
+  request_payload?: Record<string, unknown> | null
+  response_content?: string
+  reasoning_content?: string
   created_at: string
 }
 
@@ -384,6 +392,9 @@ export interface PlaygroundResponse {
   primary_endpoint_id: string
   primary_endpoint_name: string
   primary_impl_id: string
+  served_model_id?: string
+  finish_reason?: string | null
+  request_payload?: Record<string, unknown> | null
   content: string
   reasoning: string
   ttft_ms: number | null

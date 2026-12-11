@@ -83,6 +83,7 @@ class DeploymentManager:
         self._drain_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_tasks: set[asyncio.Task[None]] = set()
         self._reserved_ports: set[int] = set()
+        self._last_log_flush: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Event Bus & Implementation Resolution Helpers
@@ -416,6 +417,19 @@ class DeploymentManager:
         try:
             payload = _json.loads(stdout_b.decode("utf-8", errors="replace"))
             runtimes = [ColabRuntimeInfo(**item) for item in payload.get("active_runtimes", [])]
+            taken_map = self._active_colab_runtime_owners()
+            by_instance = self._active_colab_instance_owners()
+            for rt in runtimes:
+                owner = taken_map.get(rt.endpoint)
+                if owner is None:
+                    for sess_name in rt.bound_sessions:
+                        if sess_name in by_instance:
+                            owner = by_instance[sess_name]
+                            break
+                if owner is not None:
+                    rt.assigned_endpoint_id = owner.id
+                    rt.assigned_endpoint_name = owner.name
+                    rt.assigned_endpoint_status = owner.status
             return ColabStatusResponse(
                 cli_installed=True,
                 authenticated=bool(payload.get("authenticated", True)),
@@ -449,13 +463,161 @@ class DeploymentManager:
             await self._emit("route_updated", pol.model_dump())
         return removed
 
+    def _active_colab_instance_owners(self) -> dict[str, Endpoint]:
+        """Return {instance_name: Endpoint} for all active Colab endpoints."""
+        by_inst: dict[str, Endpoint] = {}
+        for ep in self.store.list_endpoints(include_metrics=False):
+            if ep.deploy_mode != "colab" or ep.status in ("stopped", "unreachable"):
+                continue
+            inst = ep.metadata.get("instance") if isinstance(ep.metadata, dict) else None
+            if isinstance(inst, str) and inst.strip():
+                by_inst[inst.strip()] = ep
+            else:
+                port = _extract_port(ep.base_url)
+                if port is not None:
+                    by_inst[f"{ep.impl_id}-{port}"] = ep
+        return by_inst
+
+    def _active_colab_runtime_owners(self) -> dict[str, Endpoint]:
+        """Return {colab_runtime_endpoint: Endpoint} for all non-stopped/non-failed Colab endpoints."""
+        owners: dict[str, Endpoint] = {}
+        for ep in self.store.list_endpoints(include_metrics=False):
+            if ep.deploy_mode != "colab" or ep.status in ("stopped", "unreachable"):
+                continue
+            rt_ep = ep.metadata.get("colab_runtime_endpoint") if isinstance(ep.metadata, dict) else None
+            if isinstance(rt_ep, str) and rt_ep.strip():
+                owners[rt_ep.strip()] = ep
+        return owners
+
+    @staticmethod
+    def _is_runtime_compatible(rt: ColabRuntimeInfo, logical_model: str, hardware_target: str) -> tuple[bool, str]:
+        accel = rt.accelerator.upper()
+        hw = hardware_target.lower()
+        # 35B models (e.g. qwen35_35b_a3b, ~21.5 GiB weights + KV/GDN state) OOM on 24 GB L4/T4 GPUs.
+        if "35b" in logical_model.lower() and accel in ("L4", "T4", "G4"):
+            return (
+                False,
+                f"Colab runtime '{rt.endpoint}' is an {accel} (<=24 GB VRAM), which cannot fit {logical_model} (~25+ GB required). Use an A100 or H100 runtime.",
+            )
+        if hw.startswith("h100") and accel not in ("H100", "B200"):
+            # Allow A100 only if profile wasn't strictly H100, else warn
+            pass
+        return True, ""
+
+    async def clear_failed_endpoints(self) -> int:
+        """Remove all unreachable/stopped endpoints without affecting active Colab GPUs."""
+        removed = 0
+        affected_models: set[str] = set()
+        for ep in self.store.list_endpoints(include_metrics=False):
+            if ep.status in ("unreachable", "stopped"):
+                affected_models.add(ep.logical_model)
+                await self.stop_endpoint(ep.id, kill_remote_vllm=False)
+                if self.store.delete_endpoint(ep.id):
+                    removed += 1
+                    await self._emit(
+                        "endpoint_updated",
+                        {"id": ep.id, "logical_model": ep.logical_model, "deleted": True},
+                    )
+        for lm in sorted(affected_models):
+            pol = self.store.get_route_policy(lm)
+            await self._emit("route_updated", pol.model_dump())
+        return removed
+
     # ------------------------------------------------------------------
     # Deploy Jobs (Simulator & Colab)
     # ------------------------------------------------------------------
 
     async def start_deploy(self, req: DeployRequest) -> DeployJob:
-        """Create an in-progress ('starting') Endpoint + DeployJob and execute asynchronously."""
+        """Create an in-progress ('starting') Endpoint + DeployJob and execute asynchronously.
+
+        Enforces strict 1-to-1 Colab GPU hardware reservation: once a Colab GPU runtime is
+        assigned to an active ('starting' | 'healthy' | 'degraded') endpoint, no second
+        deployment may target that hardware until the existing endpoint is stopped/deleted.
+        """
         impl_meta = self._resolve_impl(req.impl_key, req.deploy_mode)
+        resolved_colab_rt: ColabRuntimeInfo | None = None
+
+        if req.deploy_mode == "colab":
+            colab_status = await self.get_colab_status()
+            active_rts = colab_status.active_runtimes
+            owners = self._active_colab_runtime_owners()
+            for rt in active_rts:
+                if rt.assigned_endpoint_id and rt.endpoint not in owners:
+                    ep_obj = self.store.get_endpoint(rt.assigned_endpoint_id, include_metrics=False)
+                    if ep_obj is not None:
+                        owners[rt.endpoint] = ep_obj
+
+            requested_rt_id = (req.colab_runtime_endpoint or "").strip()
+            if requested_rt_id:
+                if requested_rt_id in owners:
+                    owner = owners[requested_rt_id]
+                    raise ValueError(
+                        f"Colab GPU '{requested_rt_id}' is already taken by '{owner.name}' ({owner.status}). "
+                        f"Stop that endpoint first or choose another GPU."
+                    )
+                matched = next((r for r in active_rts if r.endpoint == requested_rt_id), None)
+                if matched is None:
+                    raise ValueError(
+                        f"Colab GPU runtime '{requested_rt_id}' is no longer connected on your account. "
+                        f"Click Refresh Colab and select an active A100/H100 runtime."
+                    )
+                ok_compat, reason = self._is_runtime_compatible(
+                    matched, impl_meta.logical_model, req.hardware_target
+                )
+                if not ok_compat:
+                    raise ValueError(reason)
+                resolved_colab_rt = matched
+            else:
+                if not active_rts:
+                    raise ValueError(
+                        "No active Google Colab GPU runtimes found on your account. "
+                        "Connect an A100/H100 runtime at https://colab.research.google.com/ first, then click Refresh Colab."
+                    )
+                untaken = [r for r in active_rts if r.endpoint not in owners]
+                if not untaken:
+                    taken_summary = ", ".join(
+                        f"{ep_id} -> {ep.name}" for ep_id, ep in owners.items()
+                    )
+                    raise ValueError(
+                        f"All {len(active_rts)} active Colab GPU runtime(s) are already taken ({taken_summary}). "
+                        f"Connect another GPU in Colab or stop an existing endpoint first."
+                    )
+                compat_untaken: list[ColabRuntimeInfo] = []
+                incompat_reasons: list[str] = []
+                for r in untaken:
+                    ok_c, reason = self._is_runtime_compatible(
+                        r, impl_meta.logical_model, req.hardware_target
+                    )
+                    if ok_c:
+                        compat_untaken.append(r)
+                    else:
+                        incompat_reasons.append(reason)
+                if not compat_untaken:
+                    raise ValueError(incompat_reasons[0])
+                accel_rank = {"H100": 0, "A100": 1, "L4": 2, "G4": 3, "T4": 4}
+                wants_high_ram = "80gb" in req.hardware_target.lower() or "custom" in impl_meta.impl_id.lower()
+                compat_untaken.sort(
+                    key=lambda r: (
+                        0 if req.hardware_target.lower().startswith(r.accelerator.lower()) else 1,
+                        accel_rank.get(r.accelerator.upper(), 50),
+                        (0 if r.machine_shape.upper() == "HIGH_RAM" else 1)
+                        if wants_high_ram
+                        else (0 if r.machine_shape.upper() != "HIGH_RAM" else 1),
+                    )
+                )
+                resolved_colab_rt = compat_untaken[0]
+                req = req.model_copy(update={"colab_runtime_endpoint": resolved_colab_rt.endpoint})
+
+            if resolved_colab_rt is not None:
+                rt_accel = resolved_colab_rt.accelerator.upper()
+                rt_shape = (resolved_colab_rt.machine_shape or "").upper()
+                if rt_accel == "H100":
+                    req = req.model_copy(update={"hardware_target": "h100_80gb"})
+                elif rt_accel == "A100":
+                    matched_hw = "a100_80gb" if rt_shape == "HIGH_RAM" else "a100_40gb"
+                    if req.hardware_target in ("a100_40gb", "a100_80gb") and req.hardware_target != matched_hw:
+                        req = req.model_copy(update={"hardware_target": matched_hw})
+
         port = req.port if req.port is not None else self.find_free_port()
         self._reserved_ports.add(port)
 
@@ -464,7 +626,12 @@ class DeploymentManager:
             endpoint_name = raw_name if "[MOCK SIM]" in raw_name.upper() else f"[MOCK SIM] {raw_name}"
             hw_label = f"local_mock ({req.hardware_target})"
         else:
-            endpoint_name = req.name or f"{impl_meta.display_name} [Colab {req.hardware_target}]"
+            shape_tag = (
+                f" {resolved_colab_rt.accelerator} {resolved_colab_rt.machine_shape}".strip()
+                if resolved_colab_rt
+                else ""
+            )
+            endpoint_name = req.name or f"{impl_meta.impl_id}-colab ({shape_tag or req.hardware_target})"
             hw_label = req.hardware_target
 
         job = DeployJob(
@@ -473,12 +640,17 @@ class DeploymentManager:
             deploy_mode=req.deploy_mode,
             status="queued",
             logs=[
-                f"[{utc_now_iso()}] Queued {req.deploy_mode} deployment for {impl_meta.impl_key} ({req.hardware_target}) on port {port}"
+                f"[{utc_now_iso()}] Queued {req.deploy_mode} deployment for {impl_meta.impl_key} "
+                f"({req.hardware_target}) on port {port}"
+                + (f" -> Colab GPU {req.colab_runtime_endpoint}" if req.colab_runtime_endpoint else "")
             ],
         )
 
-        # Immediately create the Endpoint in 'starting' ("In Progress") state so the UI
-        # truthfully reflects the live deployment progress before vLLM finishes booting.
+        instance_name = req.instance_name or f"{impl_meta.impl_id}-{port}"
+        req = req.model_copy(update={"instance_name": instance_name})
+
+        # Immediately create the Endpoint in 'starting' ("In Progress") state AND lock
+        # colab_runtime_endpoint in metadata so no concurrent deploy can claim the same GPU.
         placeholder_ep = self.store.create_endpoint(
             EndpointCreate(
                 name=endpoint_name,
@@ -495,9 +667,13 @@ class DeploymentManager:
                 deploy_mode=req.deploy_mode,
                 metadata={
                     "deploy_job_id": job.id,
+                    "instance": instance_name,
                     "port": port,
                     "requested_hardware": req.hardware_target,
-                    "progress_stage": f"Starting {req.deploy_mode} deployment...",
+                    "colab_runtime_endpoint": req.colab_runtime_endpoint,
+                    "colab_accelerator": resolved_colab_rt.accelerator if resolved_colab_rt else None,
+                    "colab_machine_shape": resolved_colab_rt.machine_shape if resolved_colab_rt else None,
+                    "progress_stage": f"Reserved {req.colab_runtime_endpoint or 'local port'} — starting deployment...",
                 },
             )
         )
@@ -512,11 +688,23 @@ class DeploymentManager:
         return job
 
     async def _append_job_log(
-        self, job: DeployJob, line: str, endpoint_id: str | None = None
+        self,
+        job: DeployJob,
+        line: str,
+        endpoint_id: str | None = None,
+        *,
+        force_flush: bool = False,
     ) -> None:
         job.logs.append(line)
         if len(job.logs) > 500:
             job.logs = job.logs[-500:]
+
+        now = time.monotonic()
+        last = self._last_log_flush.get(job.id, 0.0)
+        if not force_flush and (now - last) < 0.6:
+            return
+        self._last_log_flush[job.id] = now
+
         self.store.save_deploy_job(job)
         if endpoint_id:
             existing = self.store.get_endpoint(endpoint_id, include_metrics=False)
@@ -578,6 +766,7 @@ class DeploymentManager:
             await self._mark_endpoint_deploy_failed(endpoint_id, str(exc))
             await self._emit("deploy_updated", job.model_dump())
         finally:
+            self._last_log_flush.pop(job.id, None)
             self._reserved_ports.discard(port)
 
     async def _deploy_simulator(
@@ -756,6 +945,17 @@ class DeploymentManager:
         ok, latency_ms, detected_model = await self._probe_models(
             endpoint_url, api_key=api_key, timeout_s=6.0
         )
+        existing_ep = self.store.get_endpoint(endpoint_id, include_metrics=False)
+        merged_meta = dict(existing_ep.metadata) if existing_ep and isinstance(existing_ep.metadata, dict) else {}
+        merged_meta.update(
+            {
+                "deploy_job_id": job.id,
+                "instance": instance,
+                "port": port,
+                "colab_runtime_endpoint": req.colab_runtime_endpoint,
+                "progress_stage": "Serving on Google Colab GPU",
+            }
+        )
         self.store.update_endpoint(
             endpoint_id,
             EndpointUpdate(
@@ -763,13 +963,7 @@ class DeploymentManager:
                 api_key=api_key,
                 served_model_id=detected_model or impl_meta.served_model_id,
                 status="healthy" if ok else "degraded",
-                metadata={
-                    "deploy_job_id": job.id,
-                    "instance": instance,
-                    "port": port,
-                    "colab_runtime_endpoint": req.colab_runtime_endpoint,
-                    "progress_stage": "Serving on Google Colab GPU",
-                },
+                metadata=merged_meta,
             ),
         )
         self.store.update_endpoint_health(
@@ -993,8 +1187,8 @@ class DeploymentManager:
     # Stop & Shutdown
     # ------------------------------------------------------------------
 
-    async def stop_endpoint(self, endpoint_id: str) -> bool:
-        """Terminate a managed endpoint's subprocess / Colab tunnel and mark it stopped."""
+    async def stop_endpoint(self, endpoint_id: str, *, kill_remote_vllm: bool = True) -> bool:
+        """Stop an endpoint's local process/tunnel WITHOUT disconnecting the remote Colab VM."""
         ep = self.store.get_endpoint(endpoint_id, include_metrics=False)
         proc = self._processes.pop(endpoint_id, None)
         deploy_proc = self._processes.pop(f"deploy:{endpoint_id}", None)
@@ -1007,9 +1201,12 @@ class DeploymentManager:
         if deploy_proc is not None:
             await self._terminate_process(deploy_proc)
 
-        # If this is a managed Colab endpoint, also close its SSH tunnel & Colab session
+        # For managed Colab endpoints: ONLY close the local SSH tunnel & optionally stop remote
+        # vllm serve so VRAM is freed, NEVER calling `colab stop` (which disconnects the Colab VM!).
         if ep is not None and ep.deploy_mode == "colab" and ep.managed:
             instance = ep.metadata.get("instance") if isinstance(ep.metadata, dict) else None
+            # Only kill remote vllm if this endpoint wasn't already failed/unreachable on a GPU now owned by someone else
+            should_kill_vllm = kill_remote_vllm and ep.status in ("starting", "healthy", "degraded")
             colab_ctl = self.repo_root / "scripts" / "colab_ctl.sh"
             if isinstance(instance, str) and instance and colab_ctl.is_file():
                 try:
@@ -1018,7 +1215,8 @@ class DeploymentManager:
                         str(colab_ctl),
                         "--instance",
                         instance,
-                        "stop",
+                        "stop-local",
+                        "1" if should_kill_vllm else "0",
                         cwd=str(self.repo_root),
                         env=self._build_subprocess_env(),
                         stdout=asyncio.subprocess.DEVNULL,

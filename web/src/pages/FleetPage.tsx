@@ -68,6 +68,7 @@ export function FleetPage({
   onRefresh,
 }: FleetPageProps) {
   const [bootingPair, setBootingPair] = useState(false)
+  const [clearingFailed, setClearingFailed] = useState(false)
   const [checkingId, setCheckingId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [bannerError, setBannerError] = useState<string | null>(null)
@@ -98,15 +99,20 @@ export function FleetPage({
     () => endpoints.filter((e) => e.status === 'starting').length,
     [endpoints],
   )
+  const failedCount = useMemo(
+    () => endpoints.filter((e) => e.status === 'unreachable' || e.status === 'stopped').length,
+    [endpoints],
+  )
 
-  // Auto-poll while any endpoint is deploying in progress so logs & status stay crisp
+  // Gentle fallback poll every 6s only while a deploy is actively running
   useEffect(() => {
     if (deployingCount === 0) return
     const timer = window.setInterval(() => {
       void onRefresh()
-    }, 2000)
+      void onRefreshColab()
+    }, 6000)
     return () => window.clearInterval(timer)
-  }, [deployingCount, onRefresh])
+  }, [deployingCount, onRefresh, onRefreshColab])
 
   const handleBootSimPair = async () => {
     setBootingPair(true)
@@ -146,10 +152,26 @@ export function FleetPage({
     try {
       await api.deleteEndpoint(ep.id)
       await onRefresh()
+      void onRefreshColab()
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : `Failed to remove ${ep.name}`)
     } finally {
       setDeletingId(null)
+    }
+  }
+
+  const handleClearFailed = async () => {
+    setClearingFailed(true)
+    setBannerError(null)
+    try {
+      const res = await api.clearFailedEndpoints()
+      setBannerSuccess(`Cleared ${res.cleared} failed/stopped endpoint(s).`)
+      await onRefresh()
+      void onRefreshColab()
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to clear failed endpoints')
+    } finally {
+      setClearingFailed(false)
     }
   }
 
@@ -349,45 +371,100 @@ export function FleetPage({
           </div>
         ) : (
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-            {colabRuntimes.map((rt) => (
-              <div
-                key={rt.endpoint}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-4 py-3"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                    <span className="font-mono text-xs font-semibold text-emerald-200">
-                      {rt.accelerator} ({rt.machine_shape || rt.variant})
-                    </span>
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-zinc-400">
-                    runtime: {rt.endpoint}
-                    {rt.bound_sessions.length > 0
-                      ? ` • bound: ${rt.bound_sessions.join(', ')}`
-                      : ' • unbound (ready to adopt)'}
-                  </div>
-                </div>
+            {colabRuntimes.map((rt) => {
+              const ownerEp = endpoints.find(
+                (e) =>
+                  e.status !== 'stopped' &&
+                  e.status !== 'unreachable' &&
+                  (e.id === rt.assigned_endpoint_id ||
+                    e.metadata?.colab_runtime_endpoint === rt.endpoint),
+              )
+              const isTaken = Boolean(rt.assigned_endpoint_id || ownerEp)
+              const isSmallVram = ['L4', 'T4', 'G4'].includes(rt.accelerator.toUpperCase())
+              const ownerLabel =
+                rt.assigned_endpoint_name ?? ownerEp?.name ?? rt.bound_sessions[0] ?? 'endpoint'
+              const ownerStatus = rt.assigned_endpoint_status ?? ownerEp?.status ?? 'active'
 
-                <div className="flex items-center gap-1.5">
-                  {implementations.map((impl) => (
-                    <button
-                      key={impl.key}
-                      type="button"
-                      onClick={() => {
-                        setActiveJobId(null)
-                        setPresetColabEndpoint(rt.endpoint)
-                        setDeployTargetImpl(impl)
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
-                    >
-                      <Play className="h-2.5 w-2.5" />
-                      <span>Deploy {impl.impl_id}</span>
-                    </button>
-                  ))}
+              return (
+                <div
+                  key={rt.endpoint}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
+                    isTaken
+                      ? 'border-indigo-500/35 bg-indigo-500/5'
+                      : isSmallVram
+                        ? 'border-amber-500/30 bg-amber-500/5'
+                        : 'border-emerald-500/30 bg-emerald-500/5'
+                  }`}
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          isTaken
+                            ? 'bg-indigo-400'
+                            : isSmallVram
+                              ? 'bg-amber-400'
+                              : 'bg-emerald-400'
+                        }`}
+                      />
+                      <span className="font-mono text-xs font-semibold text-zinc-100">
+                        {rt.accelerator} ({rt.machine_shape || rt.variant}
+                        {rt.accelerator.toUpperCase() === 'A100'
+                          ? rt.machine_shape.toUpperCase() === 'HIGH_RAM'
+                            ? ' · 80GB'
+                            : ' · 40GB'
+                          : ''}
+                        )
+                      </span>
+                      {isTaken ? (
+                        <span className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
+                          TAKEN • {ownerLabel} ({ownerStatus})
+                        </span>
+                      ) : isSmallVram ? (
+                        <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+                          24GB VRAM (too small for 35B)
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                          AVAILABLE
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-zinc-400">
+                      runtime: {rt.endpoint}
+                    </div>
+                  </div>
+
+                  {isTaken ? (
+                    <span className="text-[11px] text-zinc-400">
+                      1 model per GPU — stop endpoint below to free
+                    </span>
+                  ) : isSmallVram ? (
+                    <span className="text-[11px] text-amber-300/80">
+                      Requires A100 / H100 for 35B
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      {implementations.map((impl) => (
+                        <button
+                          key={impl.key}
+                          type="button"
+                          onClick={() => {
+                            setActiveJobId(null)
+                            setPresetColabEndpoint(rt.endpoint)
+                            setDeployTargetImpl(impl)
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          <span>Deploy {impl.impl_id}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>
@@ -410,6 +487,21 @@ export function FleetPage({
           </div>
 
           <div className="flex items-center gap-2">
+            {failedCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => void handleClearFailed()}
+                disabled={clearingFailed}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                {clearingFailed ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                )}
+                <span>Clear Failed ({failedCount})</span>
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={handleBootSimPair}
@@ -918,6 +1010,22 @@ function buildUniqueEndpointName(base: string, existingNames: string[]): string 
   return `${base}-${idx}`
 }
 
+function inferProfileForColabRuntime(
+  rt: ColabStatusResponse['active_runtimes'][number] | undefined,
+  choices: string[],
+  fallback: string,
+): string {
+  if (!rt) return fallback
+  const accel = rt.accelerator.toUpperCase()
+  const shape = (rt.machine_shape || rt.variant || '').toUpperCase()
+  if (accel === 'H100' && choices.includes('h100_80gb')) return 'h100_80gb'
+  if (accel === 'A100') {
+    if (shape.includes('HIGH_RAM') && choices.includes('a100_80gb')) return 'a100_80gb'
+    if (choices.includes('a100_40gb')) return 'a100_40gb'
+  }
+  return fallback
+}
+
 function DeployModal({
   impl,
   existingEndpointNames,
@@ -933,13 +1041,32 @@ function DeployModal({
   onClose: () => void
   onJobCreated: (job: DeployJob) => Promise<void>
 }) {
-  const [deployMode, setDeployMode] = useState<ManagedDeployMode>('colab')
-  const [hardwareTarget, setHardwareTarget] = useState<string>(
-    impl.supported_hardware[0] ?? 'a100_40gb',
+  const hardwareChoices =
+    impl.supported_hardware.length > 0
+      ? impl.supported_hardware
+      : ['a100_40gb', 'a100_80gb', 'h100_80gb', 'l4_24gb']
+  const activeColabRuntimes = colabStatus?.active_runtimes ?? []
+  const availableCompatRuntimes = activeColabRuntimes.filter(
+    (rt) =>
+      !rt.assigned_endpoint_id &&
+      !['L4', 'T4', 'G4'].includes(rt.accelerator.toUpperCase()),
   )
+
+  const [deployMode, setDeployMode] = useState<ManagedDeployMode>('colab')
   const [colabRuntimeEndpoint, setColabRuntimeEndpoint] = useState<string>(
     presetColabEndpoint ?? '',
   )
+  const [hardwareTarget, setHardwareTarget] = useState<string>(() => {
+    const fallback = impl.supported_hardware[0] ?? 'a100_40gb'
+    const presetRt = presetColabEndpoint
+      ? activeColabRuntimes.find((r) => r.endpoint === presetColabEndpoint)
+      : availableCompatRuntimes.find((r) =>
+          impl.has_custom_kernels
+            ? r.machine_shape.toUpperCase() === 'HIGH_RAM'
+            : r.machine_shape.toUpperCase() !== 'HIGH_RAM',
+        ) ?? availableCompatRuntimes[0]
+    return inferProfileForColabRuntime(presetRt, hardwareChoices, fallback)
+  })
   const [name, setName] = useState<string>(() =>
     buildUniqueEndpointName(`${impl.impl_id}-colab`, existingEndpointNames),
   )
@@ -980,11 +1107,7 @@ function DeployModal({
     }
   }
 
-  const hardwareChoices =
-    impl.supported_hardware.length > 0
-      ? impl.supported_hardware
-      : ['a100_40gb', 'a100_80gb', 'h100_80gb', 'l4_24gb']
-  const activeColabRuntimes = colabStatus?.active_runtimes ?? []
+  const colabBlocked = deployMode === 'colab' && availableCompatRuntimes.length === 0
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
@@ -1044,38 +1167,66 @@ function DeployModal({
           {deployMode === 'colab' ? (
             <div className="space-y-2">
               <label className="block text-xs font-medium text-zinc-300">
-                Target Colab GPU Runtime
+                Target Colab GPU Runtime (1 model per GPU)
               </label>
               <select
                 value={colabRuntimeEndpoint}
-                onChange={(e) => setColabRuntimeEndpoint(e.target.value)}
+                onChange={(e) => {
+                  const nextEp = e.target.value
+                  setColabRuntimeEndpoint(nextEp)
+                  const fallback = impl.supported_hardware[0] ?? 'a100_40gb'
+                  const selectedRt = nextEp
+                    ? activeColabRuntimes.find((r) => r.endpoint === nextEp)
+                    : availableCompatRuntimes[0]
+                  setHardwareTarget(
+                    inferProfileForColabRuntime(selectedRt, hardwareChoices, fallback),
+                  )
+                }}
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
               >
                 <option value="">
-                  Auto-adopt unbound Colab GPU (or request new runtime via colab-cli)
+                  Auto-select available A100 / H100 GPU ({availableCompatRuntimes.length} available)
                 </option>
-                {activeColabRuntimes.map((rt) => (
-                  <option key={rt.endpoint} value={rt.endpoint}>
-                    {rt.accelerator} ({rt.machine_shape || rt.variant}) — {rt.endpoint}
-                    {rt.bound_sessions.length > 0
-                      ? ` [bound: ${rt.bound_sessions.join(', ')}]`
-                      : ' [unbound]'}
-                  </option>
-                ))}
+                {activeColabRuntimes.map((rt) => {
+                  const isTaken = Boolean(rt.assigned_endpoint_id)
+                  const isSmall = ['L4', 'T4', 'G4'].includes(rt.accelerator.toUpperCase())
+                  const disabled = isTaken || isSmall
+                  const statusNote = isTaken
+                    ? ` [TAKEN by ${rt.assigned_endpoint_name ?? 'endpoint'}]`
+                    : isSmall
+                      ? ' [24GB VRAM — incompatible with 35B]'
+                      : ' [AVAILABLE]'
+                  return (
+                    <option key={rt.endpoint} value={rt.endpoint} disabled={disabled}>
+                      {rt.accelerator} ({rt.machine_shape || rt.variant}) — {rt.endpoint}
+                      {statusNote}
+                    </option>
+                  )
+                })}
               </select>
-              {activeColabRuntimes.length === 0 ? (
+              {availableCompatRuntimes.length === 0 ? (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                  <strong>Heads up:</strong> 0 active Colab GPU runtimes detected on your account.
-                  Colab CLI&apos;s direct GPU allocator often hits a 30s timeout — for <strong className="underline">&lt;1s adoption</strong>, open{' '}
-                  <a
-                    href="https://colab.research.google.com/"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="underline text-amber-100"
-                  >
-                    colab.research.google.com
-                  </a>{' '}
-                  and connect an A100/H100 runtime first, then deploy!
+                  {activeColabRuntimes.length === 0 ? (
+                    <>
+                      <strong>No active Colab GPUs detected.</strong> Open{' '}
+                      <a
+                        href="https://colab.research.google.com/"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline text-amber-100"
+                      >
+                        colab.research.google.com
+                      </a>
+                      , connect an <strong>A100</strong> or <strong>H100</strong> runtime, click{' '}
+                      <strong>Refresh Colab</strong>, then deploy.
+                    </>
+                  ) : (
+                    <>
+                      <strong>No available A100/H100 GPUs free.</strong> Every connected A100/H100
+                      is already assigned (1 model per GPU) or is a 24GB L4. Stop an active endpoint
+                      first or connect another A100/H100 runtime in Colab.
+                    </>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -1156,8 +1307,8 @@ function DeployModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+              disabled={submitting || colabBlocked}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1356,7 +1507,7 @@ function RegisterEndpointModal({
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               <span>Register Endpoint</span>
@@ -1476,7 +1627,7 @@ function ScaffoldImplModal({
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               <span>Create Namespace</span>
