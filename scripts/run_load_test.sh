@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
-LOAD_TEST_PY="$ROOT_DIR/load_test.py"
+export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ ! -x "$PYTHON_BIN" ]]; then
   echo "Error: Python venv not found at $PYTHON_BIN." >&2
@@ -30,9 +30,9 @@ Examples:
   ./scripts/run_load_test.sh heavy --thinking --domain coding
   ./scripts/run_load_test.sh --concurrency 8 --requests 20 --prompt-profile multiturn
 
-All load_test.py flags:
+All load test flags:
 EOF
-  "$PYTHON_BIN" "$LOAD_TEST_PY" --help
+  "$PYTHON_BIN" -m custom_infer.bench.load_test --help
 }
 
 # Handle help without requiring the server to be up.
@@ -139,4 +139,4 @@ if ! curl "${CURL_ARGS[@]}" "$MODELS_URL" >/dev/null 2>&1; then
   exit 1
 fi
 
-exec "$PYTHON_BIN" "$LOAD_TEST_PY" "${ARGS[@]}"
+exec "$PYTHON_BIN" -m custom_infer.bench.load_test "${ARGS[@]}"

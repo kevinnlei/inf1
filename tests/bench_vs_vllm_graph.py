@@ -11,8 +11,8 @@ from __future__ import annotations
 import torch
 
 from custom_infer.hardware import detect_gpu
-from custom_infer.ops.gdn_decode import fused_gdn_decode
-from custom_infer.ops.rmsnorm_gated import fused_rmsnorm_gated
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops.gdn_decode import fused_gdn_decode
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops.rmsnorm_gated import fused_rmsnorm_gated
 
 
 def bench_graph(fn, replays: int = 50, iters: int = 30) -> float:

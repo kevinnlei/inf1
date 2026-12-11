@@ -9,11 +9,22 @@ Zero-point convention:
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
-from custom_infer.ops import _load_cuda_ext
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU control-plane host without PyTorch
+    torch = None  # type: ignore[assignment]
+
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops import _load_cuda_ext
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise ImportError("PyTorch is required to execute custom_infer ops.")
 
 
 def sm80_w4a16_gemv(
@@ -25,6 +36,7 @@ def sm80_w4a16_gemv(
     zero_offset: int = 1,
 ) -> torch.Tensor:
     """Compute `x @ dequant(qweight, scales, qzeros)` using SM80 Split-K W4A16 GEMV."""
+    _require_torch()
     if (
         x.is_cuda
         and x.dtype in (torch.bfloat16, torch.float16)
@@ -58,6 +70,7 @@ def pack_gptq_int4(
     - `scales`:  `[K // group_size, N]` (`scale_dtype` or `weight.dtype`).
     - `qzeros`:  `[K // group_size, N // 8]` int32 if `not symmetric`, else `None`.
     """
+    _require_torch()
     assert weight.ndim == 2, "weight must be 2D [K, N]"
     K, N = weight.shape
     assert K % 8 == 0 and K % group_size == 0, "K must be divisible by 8 and group_size"
@@ -111,6 +124,7 @@ def dequantize_gptq_int4(
     zero_offset: int = 1,
 ) -> torch.Tensor:
     """Unpack GPTQ-Int4 `(qweight, scales, qzeros)` into FP32 `[K, N]`."""
+    _require_torch()
     device = qweight.device
     K_pack, N = qweight.shape
     K = K_pack * 8
@@ -140,6 +154,7 @@ def reference_w4a16_gemv(
     zero_offset: int = 1,
 ) -> torch.Tensor:
     """Pure-PyTorch FP32 reference for GPTQ-Int4 W4A16 GEMV."""
+    _require_torch()
     w_fp32 = dequantize_gptq_int4(
         qweight, scales, qzeros=qzeros, group_size=group_size, zero_offset=zero_offset
     )

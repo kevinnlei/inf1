@@ -10,7 +10,7 @@ import os
 import pytest
 import torch
 
-from custom_infer.ops import (
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops import (
     fused_gdn_decode,
     fused_moe_combine,
     fused_moe_combine_rmsnorm,

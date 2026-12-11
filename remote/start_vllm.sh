@@ -2,10 +2,26 @@
 set -euo pipefail
 
 # Profile- and mode-aware vLLM launcher for Colab A100 / H100.
-# Supports SERVE_MODE=baseline | tuned | custom and PROFILE=auto | a100_40gb | a100_80gb | h100_80gb.
+# Supports:
+#   - SERVE_MODE=baseline | tuned | custom | custom_only
+#   - CUSTOM_INFER_IMPL=<model_id>/<impl_id> (e.g. qwen35_35b_a3b/custom_a, qwen35_35b_a3b/vllm_stock)
+#   - PROFILE=auto | a100_40gb | a100_80gb | h100_80gb
 
 REMOTE_DIR="${REMOTE_DIR:-/content/custom-model-inferencing}"
-SERVE_MODE="${SERVE_MODE:-tuned}"
+USER_SERVE_MODE="${SERVE_MODE:-}"
+CUSTOM_INFER_IMPL="${CUSTOM_INFER_IMPL:-}"
+CUSTOM_INFER_BUILD_IMPLS="${CUSTOM_INFER_BUILD_IMPLS:-}"
+
+if [[ -n "$USER_SERVE_MODE" ]]; then
+  SERVE_MODE="$USER_SERVE_MODE"
+elif [[ "$CUSTOM_INFER_IMPL" == "vllm_stock" || "$CUSTOM_INFER_IMPL" == */vllm_stock ]]; then
+  SERVE_MODE="baseline"
+elif [[ -n "$CUSTOM_INFER_IMPL" ]]; then
+  SERVE_MODE="custom"
+else
+  SERVE_MODE="tuned"
+fi
+
 PROFILE="${PROFILE:-auto}"
 FORCE_RESTART="${FORCE_RESTART:-0}"
 EXPLICIT_MODEL="${EXPLICIT_MODEL:-0}"
@@ -51,7 +67,13 @@ USER_MTP_NUM_SPEC_TOKENS="$MTP_NUM_SPEC_TOKENS"
 USER_MAMBA_SSM_CACHE_DTYPE="$MAMBA_SSM_CACHE_DTYPE"
 USER_LM_ONLY="$LANGUAGE_MODEL_ONLY"
 
-PROFILE_FILE="${REMOTE_DIR}/configs/profiles/${PROFILE}.env"
+# Resolve namespaced implementation profile under src/custom_infer/models/<model>/<impl>/profiles/.
+DEFAULT_IMPL_FOR_MODE="qwen35_35b_a3b/custom_a"
+if [[ "$SERVE_MODE" == "baseline" ]]; then
+  DEFAULT_IMPL_FOR_MODE="qwen35_35b_a3b/vllm_stock"
+fi
+TARGET_IMPL="${CUSTOM_INFER_IMPL:-$DEFAULT_IMPL_FOR_MODE}"
+PROFILE_FILE="${REMOTE_DIR}/src/custom_infer/models/${TARGET_IMPL}/profiles/${PROFILE}.env"
 if [[ -f "$PROFILE_FILE" ]]; then
   echo "Loading hardware profile: ${PROFILE_FILE}"
   # shellcheck disable=SC1090
@@ -187,12 +209,14 @@ VLLM_ARGS=(
 if [[ "$SERVE_MODE" == "baseline" || "$SERVE_MODE" == "custom_only" ]]; then
   if [[ "$SERVE_MODE" == "custom_only" ]]; then
     export CUSTOM_INFER_ENABLE=1
+    export CUSTOM_INFER_IMPL="${CUSTOM_INFER_IMPL:-qwen35_35b_a3b/custom_a}"
     export CUSTOM_INFER_GDN="${CUSTOM_INFER_GDN:-1}"
     export CUSTOM_INFER_RMSNORM_GATED="${CUSTOM_INFER_RMSNORM_GATED:-1}"
     export CUSTOM_INFER_MOE_COMBINE="${CUSTOM_INFER_MOE_COMBINE:-1}"
     export CUSTOM_INFER_W4A16_GEMV="${CUSTOM_INFER_W4A16_GEMV:-1}"
   else
     export CUSTOM_INFER_ENABLE=0
+    export CUSTOM_INFER_IMPL="${CUSTOM_INFER_IMPL:-qwen35_35b_a3b/vllm_stock}"
   fi
   VLLM_ARGS+=(--gpu-memory-utilization "${GPU_MEM_UTIL:-0.90}")
 else
@@ -224,12 +248,16 @@ else
 
   if [[ "$SERVE_MODE" == "custom" ]]; then
     export CUSTOM_INFER_ENABLE=1
+    export CUSTOM_INFER_IMPL="${CUSTOM_INFER_IMPL:-qwen35_35b_a3b/custom_a}"
     export CUSTOM_INFER_GDN="${CUSTOM_INFER_GDN:-1}"
     export CUSTOM_INFER_RMSNORM_GATED="${CUSTOM_INFER_RMSNORM_GATED:-1}"
     export CUSTOM_INFER_MOE_COMBINE="${CUSTOM_INFER_MOE_COMBINE:-1}"
     export CUSTOM_INFER_W4A16_GEMV="${CUSTOM_INFER_W4A16_GEMV:-1}"
   else
     export CUSTOM_INFER_ENABLE=0
+    if [[ -n "$CUSTOM_INFER_IMPL" ]]; then
+      export CUSTOM_INFER_IMPL
+    fi
   fi
 fi
 
@@ -239,7 +267,8 @@ fi
 
 echo "=== Launching vLLM server in background ==="
 echo "Mode:          $SERVE_MODE"
-echo "Profile:       $PROFILE"
+echo "Impl:          ${CUSTOM_INFER_IMPL:-default}"
+echo "Profile:       $PROFILE ($PROFILE_FILE)"
 echo "Model:         $MODEL_ID"
 echo "Port:          127.0.0.1:$PORT"
 echo "Max model len: $MAX_MODEL_LEN"

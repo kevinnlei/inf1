@@ -22,6 +22,13 @@ DEFAULT_MODEL = os.environ.get("QWEN_MODEL", "Qwen/Qwen3.5-35B-A3B-FP8")
 DEFAULT_TIMEOUT = float(os.environ.get("QWEN_TIMEOUT", "180"))
 
 
+def _normalize_gateway_url(url: str) -> str:
+    clean = url.strip().rstrip("/")
+    if clean and not clean.endswith("/v1"):
+        clean = f"{clean}/v1"
+    return clean
+
+
 def _get_endpoint() -> tuple[str, str]:
     """Resolve (api_base, api_key) from env vars or .run/endpoint.env dynamically."""
     env_file_vals: dict[str, str] = {}
@@ -31,8 +38,10 @@ def _get_endpoint() -> tuple[str, str]:
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 env_file_vals[k.strip()] = v.strip()
+    gateway_url = _normalize_gateway_url(os.environ.get("CUSTOM_INFER_GATEWAY_URL", ""))
     api_base = (
         os.environ.get("QWEN_API_BASE")
+        or gateway_url
         or env_file_vals.get("QWEN_API_BASE")
         or "http://127.0.0.1:8000/v1"
     ).rstrip("/")

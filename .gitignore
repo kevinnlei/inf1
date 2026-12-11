@@ -26,6 +26,11 @@ dist/
 *.tar.gz
 *.log
 
+# Frontend dependencies & build
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
 # OS / Editor artifacts
 .DS_Store
 ._*

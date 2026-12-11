@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import torch
-import torch.nn.functional as F
+if TYPE_CHECKING:
+    import torch
 
-from custom_infer.ops import _load_cuda_ext
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - CPU control-plane host without PyTorch
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops import _load_cuda_ext
 
 
 _ACTIVATION_TO_ID = {
@@ -15,6 +22,11 @@ _ACTIVATION_TO_ID = {
     "swish": 0,
     "sigmoid": 1,
 }
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise ImportError("PyTorch is required to execute custom_infer ops.")
 
 
 def fused_rmsnorm_gated(
@@ -31,6 +43,7 @@ def fused_rmsnorm_gated(
     Supports both `weight` of shape `[D]` (per-channel) and `[group_size]`
     (shared across groups), `z=None`, and `norm_before_gate` True or False.
     """
+    _require_torch()
     act_key = activation.lower()
     if act_key not in _ACTIVATION_TO_ID:
         raise ValueError(f"Unsupported activation {activation!r}; expected one of {list(_ACTIVATION_TO_ID)}")
@@ -75,6 +88,7 @@ def reference_rmsnorm_gated(
     activation: str = "silu",
 ) -> torch.Tensor:
     """Pure-PyTorch FP32 reference for RMSNormGated."""
+    _require_torch()
     orig_shape = x.shape
     orig_dtype = x.dtype
     D = orig_shape[-1]

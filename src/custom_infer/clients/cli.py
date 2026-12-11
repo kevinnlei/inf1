@@ -25,10 +25,19 @@ def _load_endpoint_env() -> dict[str, str]:
     return vals
 
 
+def _normalize_gateway_url(url: str) -> str:
+    clean = url.strip().rstrip("/")
+    if clean and not clean.endswith("/v1"):
+        clean = f"{clean}/v1"
+    return clean
+
+
 def main() -> None:
     ep_env = _load_endpoint_env()
+    gateway_env = _normalize_gateway_url(os.environ.get("CUSTOM_INFER_GATEWAY_URL", ""))
     default_base = (
         os.environ.get("QWEN_API_BASE")
+        or gateway_env
         or ep_env.get("QWEN_API_BASE")
         or "http://127.0.0.1:8000/v1"
     )
@@ -37,7 +46,7 @@ def main() -> None:
     )
 
     parser = argparse.ArgumentParser(
-        description="Query Colab-hosted Qwen3.5-35B-A3B via vLLM."
+        description="Query Colab-hosted Qwen3.5-35B-A3B via vLLM or local Control Plane gateway."
     )
     parser.add_argument(
         "prompt",
@@ -45,8 +54,13 @@ def main() -> None:
         default="Explain Mixture-of-Experts in 3 concise bullets.",
     )
     parser.add_argument("--system", default="", help="Optional system prompt.")
-    parser.add_argument("--model", default=os.environ.get("QWEN_MODEL", ""))
-    parser.add_argument("--base-url", default=default_base)
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument(
+        "--gateway",
+        action="store_true",
+        help="Shortcut for --base-url http://127.0.0.1:8080/v1 --model qwen35_35b_a3b.",
+    )
     parser.add_argument("--api-key", default=default_key)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=1024)
@@ -59,11 +73,20 @@ def main() -> None:
     parser.add_argument("--stream", action="store_true", help="Stream output tokens.")
     args = parser.parse_args()
 
+    if args.gateway:
+        base_url = args.base_url or gateway_env or "http://127.0.0.1:8080/v1"
+        resolved_model_arg = args.model if args.model is not None else "qwen35_35b_a3b"
+    else:
+        base_url = args.base_url or default_base
+        resolved_model_arg = (
+            args.model if args.model is not None else os.environ.get("QWEN_MODEL", "")
+        )
+
     client = OpenAI(
         api_key=args.api_key,
-        base_url=args.base_url,
+        base_url=base_url,
     )
-    model_id = args.model or client.models.list().data[0].id
+    model_id = resolved_model_arg or client.models.list().data[0].id
 
     messages: list[dict[str, str]] = []
     if args.system:
@@ -83,6 +106,8 @@ def main() -> None:
             stream=True,
         )
         for chunk in stream:
+            if not chunk.choices:
+                continue
             delta = chunk.choices[0].delta
             reasoning = getattr(delta, "reasoning", None) or getattr(
                 delta, "reasoning_content", None

@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
-from custom_infer.ops import _load_cuda_ext
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU control-plane host without PyTorch
+    torch = None  # type: ignore[assignment]
+
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops import _load_cuda_ext
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise ImportError("PyTorch is required to execute custom_infer ops.")
 
 
 def fused_moe_combine(
@@ -16,6 +27,7 @@ def fused_moe_combine(
     residual: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute `routed_out + sigmoid(shared_gate) * shared_out (+ residual)` in one pass."""
+    _require_torch()
     if (
         routed_out.is_cuda
         and routed_out.dtype in (torch.bfloat16, torch.float16)
@@ -42,6 +54,7 @@ def fused_moe_combine_rmsnorm(
 
     Returns `(normed_out, updated_residual)`.
     """
+    _require_torch()
     if (
         routed_out.is_cuda
         and routed_out.dtype in (torch.bfloat16, torch.float16)
@@ -82,6 +95,7 @@ def reference_moe_combine(
     residual: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Pure-PyTorch FP32 reference for MoE combine."""
+    _require_torch()
     gate = _broadcast_gate(shared_gate, routed_out.shape)
     out = routed_out.float() + gate * shared_out.float()
     if residual is not None:
@@ -99,6 +113,7 @@ def reference_moe_combine_rmsnorm(
     gemma_style: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch FP32 reference for MoE combine + residual + RMSNorm."""
+    _require_torch()
     gate = _broadcast_gate(shared_gate, routed_out.shape)
     h = routed_out.float() + gate * shared_out.float()
     if residual is not None:

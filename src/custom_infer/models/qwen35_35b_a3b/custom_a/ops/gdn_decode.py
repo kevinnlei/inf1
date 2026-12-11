@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
-import math
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import torch
-import torch.nn.functional as F
+if TYPE_CHECKING:
+    import torch
 
-from custom_infer.ops import _load_cuda_ext
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - CPU control-plane host without PyTorch
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+from custom_infer.models.qwen35_35b_a3b.custom_a.ops import _load_cuda_ext
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise ImportError("PyTorch is required to execute custom_infer ops.")
 
 
 def fused_gdn_decode(
@@ -37,6 +48,7 @@ def fused_gdn_decode(
     supporting both FP32 and FP16/BF16 recurrent state storage (`h0`/`ht`) with
     strictly FP32 register math.
     """
+    _require_torch()
     eff_scale = float(q.shape[-1] ** -0.5) if scale is None else float(scale)
 
     if q.is_cuda and _load_cuda_ext() is not None:
@@ -108,6 +120,7 @@ def reference_gdn_decode(
     beta_scale: float = 1.0,
 ) -> torch.Tensor:
     """Pure-PyTorch FP32 reference matching vLLM's fused_sigmoid_gating_delta_rule_update."""
+    _require_torch()
     B, T, H, K = q.shape
     _, _, HV, V = v.shape
     eff_scale = (K ** -0.5) if scale is None else float(scale)

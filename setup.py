@@ -1,10 +1,14 @@
-"""Build script for custom_infer with optional bare-metal CUDA C++ extension.
+"""Build script for custom_infer with optional namespaced bare-metal CUDA C++ extensions.
 
 When building on a CUDA host (e.g. Colab A100/H100 with nvcc + PyTorch CUDA)
-and `CUSTOM_INFER_BUILD_CUDA` is not explicitly set to "0", compiles `csrc/`
-into `custom_infer._C` targeting the detected SM architecture (or
-`TORCH_CUDA_ARCH_LIST`). On macOS / CPU-only hosts, builds a pure-Python
-package cleanly so local CLI/MCP/load-test tooling installs without CUDA.
+and `CUSTOM_INFER_BUILD_CUDA` is not explicitly set to "0", scans:
+    src/custom_infer/models/<model_id>/<impl_id>/csrc/bindings.cpp
+(optionally filtered by `CUSTOM_INFER_BUILD_IMPLS`, comma-separated `<model>/<impl>`)
+and compiles each into `custom_infer.models.<model_id>.<impl_id>._C` targeting
+the detected SM architecture (or `CUSTOM_INFER_CUDA_ARCH`).
+
+On macOS / CPU-only hosts, builds a pure-Python package cleanly so local
+control-plane/CLI/MCP/load-test tooling installs without CUDA.
 """
 
 from __future__ import annotations
@@ -15,22 +19,50 @@ from setuptools import setup
 
 
 ROOT = Path(__file__).resolve().parent
-CSRC_DIR = ROOT / "csrc"
+MODELS_DIR = ROOT / "src" / "custom_infer" / "models"
+CSRC_COMMON_INCLUDE = ROOT / "src" / "custom_infer" / "csrc_common" / "include"
 
 
-def _cuda_sources() -> list[str]:
-    if not CSRC_DIR.is_dir():
+def _parse_build_impl_filter() -> set[str] | None:
+    raw = os.environ.get("CUSTOM_INFER_BUILD_IMPLS", "").strip()
+    if not raw:
+        return None
+    items = {item.strip() for item in raw.split(",") if item.strip()}
+    return items or None
+
+
+def _discover_cuda_extensions() -> list[tuple[str, str, Path, list[str]]]:
+    """Return list of (model_id, impl_id, csrc_dir, relative_sources) to build."""
+    if not MODELS_DIR.is_dir():
         return []
-    sources: list[str] = []
-    bindings = CSRC_DIR / "bindings.cpp"
-    if bindings.is_file():
-        sources.append(str(bindings.relative_to(ROOT)))
-    kernels_dir = CSRC_DIR / "kernels"
-    if kernels_dir.is_dir():
-        for cu in sorted(kernels_dir.glob("*.cu")):
-            if not cu.name.startswith("."):
-                sources.append(str(cu.relative_to(ROOT)))
-    return sources
+
+    impl_filter = _parse_build_impl_filter()
+    discovered: list[tuple[str, str, Path, list[str]]] = []
+
+    for bindings in sorted(MODELS_DIR.glob("*/*/csrc/bindings.cpp")):
+        csrc_dir = bindings.parent
+        impl_dir = csrc_dir.parent
+        model_dir = impl_dir.parent
+        model_id = model_dir.name
+        impl_id = impl_dir.name
+
+        if model_id.startswith(("_", ".")) or impl_id.startswith(("_", ".")):
+            continue
+
+        key = f"{model_id}/{impl_id}"
+        if impl_filter is not None and key not in impl_filter and impl_id not in impl_filter:
+            continue
+
+        sources: list[str] = [str(bindings.relative_to(ROOT))]
+        kernels_dir = csrc_dir / "kernels"
+        if kernels_dir.is_dir():
+            for cu in sorted(kernels_dir.glob("*.cu")):
+                if not cu.name.startswith("."):
+                    sources.append(str(cu.relative_to(ROOT)))
+
+        discovered.append((model_id, impl_id, csrc_dir, sources))
+
+    return discovered
 
 
 def _detect_arch_flags(torch) -> list[str]:
@@ -57,8 +89,8 @@ def _get_ext_modules_and_cmdclass():
     if os.environ.get("CUSTOM_INFER_BUILD_CUDA", "auto").lower() in ("0", "false", "no"):
         return [], {}
 
-    sources = _cuda_sources()
-    if not sources:
+    targets = _discover_cuda_extensions()
+    if not targets:
         return [], {}
 
     try:
@@ -70,7 +102,6 @@ def _get_ext_modules_and_cmdclass():
     if CUDA_HOME is None:
         return [], {}
 
-    include_dirs = [str(CSRC_DIR / "include")]
     arch_flags = _detect_arch_flags(torch)
 
     nvcc_flags = [
@@ -88,16 +119,26 @@ def _get_ext_modules_and_cmdclass():
     ]
     cxx_flags = ["-O3", "-std=c++20"]
 
-    ext = CUDAExtension(
-        name="custom_infer._C",
-        sources=sources,
-        include_dirs=include_dirs,
-        extra_compile_args={
-            "cxx": cxx_flags,
-            "nvcc": nvcc_flags,
-        },
-    )
-    return [ext], {"build_ext": BuildExtension.with_options(use_ninja=True)}
+    ext_modules = []
+    for model_id, impl_id, csrc_dir, sources in targets:
+        include_dirs = [str(CSRC_COMMON_INCLUDE)]
+        local_include = csrc_dir / "include"
+        if local_include.is_dir():
+            include_dirs.append(str(local_include))
+
+        ext_modules.append(
+            CUDAExtension(
+                name=f"custom_infer.models.{model_id}.{impl_id}._C",
+                sources=sources,
+                include_dirs=include_dirs,
+                extra_compile_args={
+                    "cxx": cxx_flags,
+                    "nvcc": nvcc_flags,
+                },
+            )
+        )
+
+    return ext_modules, {"build_ext": BuildExtension.with_options(use_ninja=True)}
 
 
 ext_modules, cmdclass = _get_ext_modules_and_cmdclass()

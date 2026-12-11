@@ -6,9 +6,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 import math
@@ -423,6 +424,9 @@ class RequestResult:
     prompt_id: str = ""
     domain: str = ""
     approx_input_tokens: int = 0
+    routed_endpoint_id: str | None = None
+    routed_impl_id: str | None = None
+    shadow_triggered: bool = False
 
 
 @dataclass
@@ -449,6 +453,8 @@ class ConcurrencySummary:
     latency_p99_s: float | None
     latency_mean_s: float | None
     error_counts: dict[str, int] = field(default_factory=dict)
+    routed_counts: dict[str, int] = field(default_factory=dict)
+    shadow_triggered_count: int = 0
 
 
 def percentile(values: Sequence[float], pct: float) -> float | None:
@@ -761,6 +767,9 @@ async def consume_sse_stream(
     approx_input_tokens: int = 0,
     start_time: float,
     status_code: int = 200,
+    routed_endpoint_id: str | None = None,
+    routed_impl_id: str | None = None,
+    shadow_triggered: bool = False,
     clock=time.perf_counter,
 ) -> RequestResult:
     """Consume an SSE line iterator and compute per-request streaming metrics."""
@@ -839,6 +848,9 @@ async def consume_sse_stream(
         prompt_id=prompt_id,
         domain=domain,
         approx_input_tokens=approx_input_tokens or prompt_tokens,
+        routed_endpoint_id=routed_endpoint_id,
+        routed_impl_id=routed_impl_id,
+        shadow_triggered=shadow_triggered,
     )
 
 
@@ -912,6 +924,11 @@ async def send_chat_request(
     start_time = time.perf_counter()
     try:
         async with client.stream("POST", url, json=body) as response:
+            routed_endpoint_id = response.headers.get("X-Custom-Infer-Endpoint-Id")
+            routed_impl_id = response.headers.get("X-Custom-Infer-Impl-Id")
+            raw_shadow = response.headers.get("X-Custom-Infer-Shadow-Triggered", "")
+            shadow_triggered = raw_shadow.strip().lower() in ("1", "true", "yes")
+
             if response.status_code != 200:
                 raw = await response.aread()
                 snippet = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")[:200]
@@ -925,6 +942,9 @@ async def send_chat_request(
                     prompt_id=prompt_id,
                     domain=domain,
                     approx_input_tokens=est_tokens,
+                    routed_endpoint_id=routed_endpoint_id,
+                    routed_impl_id=routed_impl_id,
+                    shadow_triggered=shadow_triggered,
                 )
 
             return await consume_sse_stream(
@@ -938,6 +958,9 @@ async def send_chat_request(
                 approx_input_tokens=est_tokens,
                 start_time=start_time,
                 status_code=response.status_code,
+                routed_endpoint_id=routed_endpoint_id,
+                routed_impl_id=routed_impl_id,
+                shadow_triggered=shadow_triggered,
             )
     except httpx.TimeoutException as exc:
         return RequestResult(
@@ -1023,6 +1046,8 @@ def summarize_results(
     itl_mean_ms = (sum(all_itls_ms) / len(all_itls_ms)) if all_itls_ms else None
 
     error_counts = dict(Counter(r.error or "Unknown error" for r in failed_reqs))
+    routed_counts = dict(Counter(r.routed_endpoint_id for r in results if r.routed_endpoint_id))
+    shadow_triggered_count = sum(1 for r in results if r.shadow_triggered)
 
     return ConcurrencySummary(
         concurrency=concurrency,
@@ -1047,6 +1072,8 @@ def summarize_results(
         latency_p99_s=percentile(latencies_s, 99),
         latency_mean_s=(sum(latencies_s) / len(latencies_s)) if latencies_s else None,
         error_counts=error_counts,
+        routed_counts=routed_counts,
+        shadow_triggered_count=shadow_triggered_count,
     )
 
 
@@ -1117,9 +1144,11 @@ async def run_concurrency_level(
     max_tokens: int,
     temperature: float,
     enable_thinking: bool,
+    on_request_done: Callable[[int, int, RequestResult], Awaitable[None] | None] | None = None,
 ) -> tuple[ConcurrencySummary, list[RequestResult]]:
     """Run a batch of requests at a fixed concurrency using an async worker pool."""
     queue: asyncio.Queue[tuple[int, PromptCase]] = asyncio.Queue()
+    total_prompts = len(prompts)
     for idx, item in enumerate(prompts):
         if isinstance(item, PromptCase):
             case = item
@@ -1136,7 +1165,7 @@ async def run_concurrency_level(
         queue.put_nowait((idx, case))
 
     results: list[RequestResult] = []
-    worker_count = min(concurrency, max(1, len(prompts)))
+    worker_count = min(concurrency, max(1, total_prompts))
 
     async def worker() -> None:
         while True:
@@ -1160,17 +1189,296 @@ async def run_concurrency_level(
                     approx_input_tokens=case.approx_input_tokens,
                 )
                 results.append(res)
+                done_count = len(results)
+                if on_request_done is not None:
+                    maybe = on_request_done(done_count, total_prompts, res)
+                    if inspect.isawaitable(maybe):
+                        await maybe
             finally:
                 queue.task_done()
 
     wall_start = time.perf_counter()
     workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
-    await asyncio.gather(*workers)
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for w in workers:
+            if not w.done():
+                w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
     wall_time_s = max(0.0, time.perf_counter() - wall_start)
 
     results.sort(key=lambda r: r.request_id)
     summary = summarize_results(concurrency, wall_time_s, results)
     return summary, results
+
+
+def _serialize_request_result(r: RequestResult) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "request_id": r.request_id,
+        "prompt_id": r.prompt_id,
+        "profile": r.profile,
+        "domain": r.domain,
+        "success": r.success,
+        "status_code": r.status_code,
+        "error": r.error,
+        "latency_s": round(r.latency_s, 6),
+        "ttft_s": round(r.ttft_s, 6) if r.ttft_s is not None else None,
+        "prompt_tokens": r.prompt_tokens,
+        "completion_tokens": r.completion_tokens,
+        "stream_chunks": r.stream_chunks,
+        "reasoning_chars": r.reasoning_chars,
+        "content_chars": r.content_chars,
+        "usage_from_server": r.usage_from_server,
+    }
+    if r.routed_endpoint_id is not None:
+        item["routed_endpoint_id"] = r.routed_endpoint_id
+    if r.routed_impl_id is not None:
+        item["routed_impl_id"] = r.routed_impl_id
+    if r.shadow_triggered:
+        item["shadow_triggered"] = True
+    return item
+
+
+def _serialize_level_run(
+    summary: ConcurrencySummary,
+    results: Sequence[RequestResult],
+) -> dict[str, Any]:
+    return {
+        "summary": asdict(summary),
+        "by_profile": summarize_by_profile(results),
+        "requests": [_serialize_request_result(r) for r in results],
+    }
+
+
+def _build_report_config(
+    *,
+    base_url: str,
+    model: str,
+    concurrency_levels: Sequence[int],
+    requests_per_level: int,
+    max_tokens: int,
+    prompt_profile: str,
+    domain: str | None,
+    thinking: bool,
+    warmup: int,
+    temperature: float,
+    timeout_s: float,
+    seed: int,
+    dataset_info: DatasetInfo,
+    all_run_results: Sequence[RequestResult],
+    all_selected_cases: Sequence[PromptCase],
+) -> dict[str, Any]:
+    completed_in_toks = [r.prompt_tokens for r in all_run_results if r.success and r.prompt_tokens > 0]
+    run_in_toks = completed_in_toks or [c.approx_input_tokens for c in all_selected_cases]
+    profile_counts = dict(Counter(p.profile for p in dataset_info.prompts))
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "base_url": base_url,
+        "model": model,
+        "concurrency_levels": list(concurrency_levels),
+        "requests": requests_per_level,
+        "max_tokens": max_tokens,
+        "prompt_profile": prompt_profile,
+        "domain": domain,
+        "thinking": thinking,
+        "warmup": warmup,
+        "temperature": temperature,
+        "timeout": timeout_s,
+        "seed": seed,
+        "dataset": {
+            "source": dataset_info.source,
+            "total_prompts_loaded": dataset_info.total_loaded,
+            "filtered_prompts": len(dataset_info.prompts),
+            "domain_filter": dataset_info.domain_filter,
+            "used_fallback": dataset_info.used_fallback,
+            "profiles_available": profile_counts,
+            "run_prompt_tokens_min": min(run_in_toks) if run_in_toks else None,
+            "run_prompt_tokens_mean": round(sum(run_in_toks) / len(run_in_toks), 1)
+            if run_in_toks
+            else None,
+            "run_prompt_tokens_max": max(run_in_toks) if run_in_toks else None,
+        },
+    }
+
+
+async def run_benchmark_sweep(
+    *,
+    base_url: str,
+    model: str | None = None,
+    api_key: str = DEFAULT_API_KEY,
+    concurrency_levels: Sequence[int] = DEFAULT_SWEEP_CONCURRENCY,
+    requests_per_level: int = 16,
+    max_tokens: int = 256,
+    prompt_profile: str = "mixed",
+    domain: str | None = None,
+    thinking: bool = False,
+    warmup: int = 1,
+    temperature: float = 0.7,
+    timeout_s: float = 180.0,
+    seed: int = 42,
+    dataset_path: str | Path | None = None,
+    on_progress: Callable[[float, str, dict[str, Any] | None], Awaitable[None] | None] | None = None,
+    check_models_endpoint: bool = True,
+) -> dict[str, Any]:
+    """Programmatically run warmup + concurrency sweep and return the JSON report schema."""
+    levels = [int(c) for c in concurrency_levels]
+    if not levels or any(c <= 0 for c in levels):
+        raise ValueError("concurrency_levels must contain one or more positive integers.")
+    if requests_per_level <= 0:
+        raise ValueError("requests_per_level must be > 0.")
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be > 0.")
+    if warmup < 0:
+        raise ValueError("warmup must be >= 0.")
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be > 0.")
+
+    dataset_info = load_prompt_dataset(dataset_path, domain=domain)
+    # Validate requested profile upfront.
+    build_prompt_cases(
+        prompt_profile,
+        1,
+        dataset=dataset_info.prompts,
+        seed=seed,
+    )
+
+    async def _emit(pct: float, message: str, partial_run: dict[str, Any] | None = None) -> None:
+        if on_progress is not None:
+            maybe = on_progress(round(max(0.0, min(100.0, pct)), 1), message, partial_run)
+            if inspect.isawaitable(maybe):
+                await maybe
+
+    max_conc = max(levels)
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    limits = httpx.Limits(
+        max_connections=max(100, max_conc * 2),
+        max_keepalive_connections=max(20, max_conc),
+    )
+    timeout = httpx.Timeout(timeout_s, connect=min(15.0, timeout_s))
+
+    total_units = warmup + len(levels) * requests_per_level
+    completed_units = 0
+    all_run_results: list[RequestResult] = []
+    all_selected_cases: list[PromptCase] = []
+    raw_runs: list[dict[str, Any]] = []
+
+    async with httpx.AsyncClient(headers=headers, limits=limits, timeout=timeout) as client:
+        if model:
+            resolved_model = model
+            if check_models_endpoint:
+                _, reachable, note = await detect_model(client, base_url, resolved_model)
+                if not reachable:
+                    raise RuntimeError(
+                        f"Unable to reach inference server at {base_url} ({note})."
+                    )
+        else:
+            resolved_model, reachable, note = await detect_model(client, base_url, DEFAULT_MODEL)
+            if not reachable:
+                raise RuntimeError(
+                    f"Unable to reach inference server at {base_url} ({note})."
+                )
+
+        await _emit(0.0, f"Starting benchmark sweep against {resolved_model}...")
+
+        if warmup > 0:
+            await _emit(0.0, f"Warming up ({warmup} request(s)) against {resolved_model}...")
+            short_pool = [p for p in dataset_info.prompts if p.profile == "short"]
+            warmup_source = short_pool if short_pool else build_inline_dataset()
+            warmup_cases = build_prompt_cases(
+                "short", warmup, dataset=warmup_source, seed=seed + 999
+            )
+            warmup_ok = 0
+            last_err: str | None = None
+            for idx, case in enumerate(warmup_cases):
+                res = await send_chat_request(
+                    client,
+                    base_url=base_url,
+                    model=resolved_model,
+                    messages=case.to_api_messages(),
+                    profile=case.profile,
+                    request_id=idx,
+                    max_tokens=min(64, max_tokens),
+                    temperature=temperature,
+                    enable_thinking=thinking,
+                    prompt_id=case.id,
+                    domain=case.domain,
+                    approx_input_tokens=case.approx_input_tokens,
+                )
+                if res.success:
+                    warmup_ok += 1
+                else:
+                    last_err = res.error
+                completed_units += 1
+                pct = (completed_units / total_units) * 100.0 if total_units > 0 else 100.0
+                await _emit(pct, f"Warmup {idx + 1}/{warmup} finished")
+            if warmup_ok == 0:
+                raise RuntimeError(
+                    f"All warmup requests failed ({last_err}). Aborting load test."
+                )
+
+        for level_idx, conc in enumerate(levels):
+            cases = build_prompt_cases(
+                prompt_profile,
+                requests_per_level,
+                dataset=dataset_info.prompts,
+                seed=seed + level_idx,
+            )
+            all_selected_cases.extend(cases)
+            level_start_units = completed_units
+
+            async def _on_req_done(
+                done: int,
+                total: int,
+                _res: RequestResult,
+                *,
+                _conc: int = conc,
+                _base_units: int = level_start_units,
+            ) -> None:
+                pct = ((_base_units + done) / total_units) * 100.0 if total_units > 0 else 100.0
+                await _emit(pct, f"Concurrency {_conc}: {done}/{total} requests done")
+
+            summary, results = await run_concurrency_level(
+                client,
+                base_url=base_url,
+                model=resolved_model,
+                concurrency=conc,
+                prompts=cases,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                enable_thinking=thinking,
+                on_request_done=_on_req_done,
+            )
+            completed_units += len(cases)
+            all_run_results.extend(results)
+            level_entry = _serialize_level_run(summary, results)
+            raw_runs.append(level_entry)
+            pct = (completed_units / total_units) * 100.0 if total_units > 0 else 100.0
+            await _emit(
+                pct,
+                f"Completed concurrency={conc} ({summary.output_tok_per_s:.1f} out tok/s)",
+                level_entry,
+            )
+
+    config = _build_report_config(
+        base_url=base_url,
+        model=resolved_model,
+        concurrency_levels=levels,
+        requests_per_level=requests_per_level,
+        max_tokens=max_tokens,
+        prompt_profile=prompt_profile,
+        domain=domain,
+        thinking=thinking,
+        warmup=warmup,
+        temperature=temperature,
+        timeout_s=timeout_s,
+        seed=seed,
+        dataset_info=dataset_info,
+        all_run_results=all_run_results,
+        all_selected_cases=all_selected_cases,
+    )
+    return {"config": config, "runs": raw_runs}
 
 
 def _fmt(val: float | None, spec: str = ".1f", dash: str = "-") -> str:
@@ -1628,65 +1936,25 @@ async def async_main(args: argparse.Namespace) -> int:
             )
             all_run_results.extend(results)
             summaries.append(summary)
-            raw_runs.append(
-                {
-                    "summary": asdict(summary),
-                    "by_profile": summarize_by_profile(results),
-                    "requests": [
-                        {
-                            "request_id": r.request_id,
-                            "prompt_id": r.prompt_id,
-                            "profile": r.profile,
-                            "domain": r.domain,
-                            "success": r.success,
-                            "status_code": r.status_code,
-                            "error": r.error,
-                            "latency_s": round(r.latency_s, 6),
-                            "ttft_s": round(r.ttft_s, 6) if r.ttft_s is not None else None,
-                            "prompt_tokens": r.prompt_tokens,
-                            "completion_tokens": r.completion_tokens,
-                            "stream_chunks": r.stream_chunks,
-                            "reasoning_chars": r.reasoning_chars,
-                            "content_chars": r.content_chars,
-                            "usage_from_server": r.usage_from_server,
-                        }
-                        for r in results
-                    ],
-                }
-            )
+            raw_runs.append(_serialize_level_run(summary, results))
 
-    completed_in_toks = [r.prompt_tokens for r in all_run_results if r.success and r.prompt_tokens > 0]
-    run_in_toks = completed_in_toks or [c.approx_input_tokens for c in all_selected_cases]
-    profile_counts = dict(Counter(p.profile for p in dataset_info.prompts))
-
-    config = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "base_url": args.base_url,
-        "model": model,
-        "concurrency_levels": concurrency_levels,
-        "requests": args.requests,
-        "max_tokens": args.max_tokens,
-        "prompt_profile": args.prompt_profile,
-        "domain": args.domain,
-        "thinking": args.thinking,
-        "warmup": args.warmup,
-        "temperature": args.temperature,
-        "timeout": args.timeout,
-        "seed": args.seed,
-        "dataset": {
-            "source": dataset_info.source,
-            "total_prompts_loaded": dataset_info.total_loaded,
-            "filtered_prompts": len(dataset_info.prompts),
-            "domain_filter": dataset_info.domain_filter,
-            "used_fallback": dataset_info.used_fallback,
-            "profiles_available": profile_counts,
-            "run_prompt_tokens_min": min(run_in_toks) if run_in_toks else None,
-            "run_prompt_tokens_mean": round(sum(run_in_toks) / len(run_in_toks), 1)
-            if run_in_toks
-            else None,
-            "run_prompt_tokens_max": max(run_in_toks) if run_in_toks else None,
-        },
-    }
+    config = _build_report_config(
+        base_url=args.base_url,
+        model=model,
+        concurrency_levels=concurrency_levels,
+        requests_per_level=args.requests,
+        max_tokens=args.max_tokens,
+        prompt_profile=args.prompt_profile,
+        domain=args.domain,
+        thinking=args.thinking,
+        warmup=args.warmup,
+        temperature=args.temperature,
+        timeout_s=args.timeout,
+        seed=args.seed,
+        dataset_info=dataset_info,
+        all_run_results=all_run_results,
+        all_selected_cases=all_selected_cases,
+    )
 
     print_results_table(summaries, config)
 
